@@ -1,0 +1,27 @@
+{
+  "IDAMetadataDescriptorVersion": 1,
+  "plugin": {
+    "name": "hexrays_cpp_reformatter",
+    "entryPoint": "hexrays_cpp_reformatter.py",
+    "version": "0.0.1",
+    "idaVersions": ">=9.5",
+    "description": "...",
+    "license": "Private",
+    "categories": [
+		"...",
+		"...",
+		"..."
+    ],
+    "pythonDependencies": [],
+    "urls": {},
+    "authors": [
+		{
+			"name": "..."
+		}
+    ],
+    "keywords": [
+		"cpp",
+		"reformatter"
+    ]
+  }
+}
