@@ -143,9 +143,38 @@ Documented deviations from the C++ source
           (0x3074ef9b has ``LABEL_14:`` between the destructor call and
           ``operator delete(v8)``).  See :func:`_label_name` and
           :func:`_targeted_labels`.
+    16. method call spelling and named cast keywords (no C++ counterpart; see
+        :func:`cppfmt_calls.normalize_method_calls` and
+        :func:`cppfmt_calls.normalize_casts`).  Both passes work on the text
+        only.  A call through the vtable pointer is detected by type, not by
+        name: the member reached by the callee's last hop is looked up in the
+        vtable block (a udt whose members are function pointers) that the
+        chain starts from, and the class relationship is likewise read off the
+        vtables - two object types are in one inheritance relation when one
+        vtable block contains the other, which is all the database records for
+        these interface types.  The relation is tested on printed type
+        spellings, since ``tinfo_t`` instances from different sources do not
+        compare equal; no type is converted.  The receiver is the first node
+        of the hop chain that is not a vtable block or a pointer to one, and
+        the operator is ``->`` or ``.`` according to whether that receiver is a
+        pointer.  The implicit ``this`` is printed as the first argument, so
+        when the argument list matches the member's prototype exactly, that
+        prototype's first parameter carries ``FAI_HIDDEN``, and the argument is
+        an object of the vtable's class (or the caller is a vtable holder), the
+        argument is moved into the receiver position instead of repeated; when
+        that argument is itself a cast between the related classes the cast is
+        dropped as redundant.  For the casts, only a pointer target is
+        rewritten: an inheritance conversion becomes ``static_cast<>``, any
+        other pointer conversion and a pointer made from an integer become
+        ``reinterpret_cast<>``, and a cast to a non-pointer type (the ``(char)``
+        narrowing that Hex-Rays prints) is left as it is.  The emitted keyword
+        and parentheses carry colour tags; the angle brackets of
+        ``static_cast<...>`` are plain text, since IDA has no colour code for
+        them.  Both passes are idempotent: a call or cast whose original text
+        is no longer on its line is skipped, so a second run changes nothing.
 
 Added passes (beyond the C++ source)
-    Three passes restore standard C++ spellings that Hex-Rays prints in its own
+    Five passes restore standard C++ spellings that Hex-Rays prints in its own
     lowered form.  All edit only the ``sv`` text, like :func:`callback`:
 
     * constructor initializer lists (:func:`_restore_ctor_initializers`).  A
@@ -160,7 +189,19 @@ Added passes (beyond the C++ source)
     * ``delete`` expressions (:func:`_restore_delete_expressions`).  The
       ``T::~T(p)`` / ``operator delete(p)`` pair inside a null-test guard is
       collapsed back into ``delete p;`` (see DEVIATION 15).
+    * method call spelling (:func:`cppfmt_calls.normalize_method_calls`).  A
+      virtual call printed through the vtable pointer
+      (``this->lpVtbl->def.PpvClientGet(this)``) is folded back into member
+      call spelling (``this->PpvClientGet()``), with the receiver taken from
+      the vtable hop chain and the implicit first argument promoted into the
+      receiver position (see DEVIATION 16).  The helper module
+      ``cppfmt_calls.py`` holds this pass and the next one.
 
+    * named cast keywords (:func:`cppfmt_calls.normalize_casts`).  The casts
+      Hex-Rays prints in C style are rewritten as ``static_cast<>`` when the
+      conversion is between two classes in an inheritance relation and as
+      ``reinterpret_cast<>`` for any other pointer conversion (see
+      DEVIATION 16).
 The plugin itself (callback plumbing, enable/disable toggle, PLUGIN entry) is
 at the bottom of the file and matches C++ lines 615-691.
 """
@@ -174,6 +215,22 @@ import ida_kernwin
 import ida_lines
 import ida_nalt
 import ida_typeinf
+
+try:
+    import cppfmt_calls
+except ImportError:
+    # the plugin is loaded under a mangled module name, so fall back to
+    # loading the sibling helper module by path
+    import importlib.util
+    import os
+
+    _spec = importlib.util.spec_from_file_location(
+        "cppfmt_calls",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "cppfmt_calls.py"),
+    )
+    cppfmt_calls = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(cppfmt_calls)
 
 # --- tuning -----------------------------------------------------------------
 
@@ -384,7 +441,17 @@ def callback(func):
     # Same ordering reason as the new-expression pass: the destructor call the
     # collapse removes must not be rewritten into a member-call statement.
     _restore_delete_expressions(func, sv)
-    finder = CallFinder()
+
+    # --- method call spelling (added pass) ---
+    # A virtual call printed through the vtable pointer is folded back into
+    # member-call spelling.  Runs after the passes above so the calls they
+    # fold away are already gone, and before the per-call rewriting below.
+    cppfmt_calls.normalize_method_calls(func, sv)
+
+    # --- named cast keywords (added pass) ---
+    # Runs last, so casts inside text the passes above produced are included.
+    cppfmt_calls.normalize_casts(func, sv)
+
     finder = CallFinder()
     finder.apply_to(func.body, None)
     nonvirtual_calls = finder.nonvirtual_calls

@@ -4,7 +4,8 @@
 
 Entry point: `hexrays_cpp_reformatter.py` (IDA 9.5+ plugin).
 `hexrays_cpp_reformatter.cpp` is the upstream C++ original, kept for reference;
-IDA does not load it.
+IDA does not load it.  `cppfmt_calls.py` is a helper module of the Python port
+(method-call spelling and named casts); it holds no entry point of its own.
 
 ## Dependencies
 
@@ -35,7 +36,15 @@ the first statement of a constructor becomes `: CMsoControl(a2)`;
 * `new` expressions - the `operator new` / `if (v == nullptr) goto` / ctor call
 expansion is collapsed to `v = new T(args);`, and the dead label plus the
 temporary's declaration are removed;
-* factory-function call arguments (per-call argument rewriting).
+* factory-function call arguments (per-call argument rewriting);
+* class-method call spelling - a call printed through the vtable pointer
+(`v4->lpVtbl->FEnabled(v4, ...)`) becomes `v4->FEnabled(...)`, with the
+implicit `this` moved into the receiver position instead of repeated;
+* named casts - a pointer conversion between classes in one inheritance
+relation becomes `static_cast<>`, any other pointer conversion (and a pointer
+made from an integer) becomes `reinterpret_cast<>`; a cast to a non-pointer
+type such as `(char)v9` is left alone; and a cast of the receiver that the
+method-call pass just made redundant is dropped.
 
 Implementation notes, including the documented deviations from the C++ source,
 are in the module docstring at the top of `hexrays_cpp_reformatter.py`.
