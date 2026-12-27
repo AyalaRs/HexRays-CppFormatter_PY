@@ -194,6 +194,7 @@ _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _GOTO_STMT_RE = re.compile(r"^goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$")
 _COND_GOTO_RE = re.compile(
     r"^if\s*\((.*)\)\s*goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$")
+_HELPER_CALL_RE = re.compile(r"\b[A-Za-z_]\w*_part\d+\s*\(")
 
 _FNPTR_DECL_RE = re.compile(
     r"\(\s*(?:__[A-Za-z0-9_]+\s+)?\*+\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\(")
@@ -274,7 +275,8 @@ def _code(text):
     """
     got = _CODE_CACHE.get(text)
     if got is None:
-        got = text.split("//", 1)[0].strip()
+        plain = ida_lines.tag_remove(text) if "\x01" in text or "\x02" in text else text
+        got = plain.split("//", 1)[0].strip()
         if len(_CODE_CACHE) > 20000:
             _CODE_CACHE.clear()
         _CODE_CACHE[text] = got
@@ -1564,15 +1566,16 @@ def _rewrite_exits(cand, body_lines):
     return out
 
 
-def _call_lines(cand, hname):
+def _call_lines(cand, hname, origin):
     pad = " " * cand.indent
+    note = pad + "// calls helper %s (split out of %s)" % (hname, origin)
     args = ", ".join(cand.args)
     if cand.call_ret:
-        return [pad + "return %s(%s);" % (hname, args)]
+        return [note, pad + "return %s(%s);" % (hname, args)]
     if not cand.status:
-        return [pad + "%s(%s);" % (hname, args)]
+        return [note, pad + "%s(%s);" % (hname, args)]
     svar = "st_" + hname.rsplit("_", 1)[-1]
-    lines = [pad + "int %s = %s(%s);" % (svar, hname, args)]
+    lines = [note, pad + "int %s = %s(%s);" % (svar, hname, args)]
     for n, (kind, what) in enumerate(cand.actions, 1):
         if kind == "goto":
             lines.append(pad + "if ( %s == %d ) goto %s;" % (svar, n, what))
@@ -1594,6 +1597,8 @@ def _scan_balance(line, state):
     opener, which is just as broken as an unclosed open.
     """
     depth, paren, brack = state
+    if "\x01" in line or "\x02" in line or "\x03" in line or "\x04" in line:
+        line = ida_lines.tag_remove(line)
     q = None
     i = 0
     n = len(line)
@@ -1718,7 +1723,7 @@ def _build_helper(cand, pre, step, fname, origin, func, decl_items, out):
     helper = _helper_lines(hname, origin, origin_ea, cand.ret_type,
                            cand.params, locals_text, body,
                            _summary(pre, cand.first, cand.last, cand))
-    return hname, helper, _call_lines(cand, hname)
+    return hname, helper, _call_lines(cand, hname, origin)
 
 
 _PLAIN_DECL_RE = re.compile(
@@ -1853,6 +1858,8 @@ def _split_once(func, out, pre):
     for cand in cands:
         if cand.stmts + len(cand.moved) >= HOT_LINES:
             continue
+        if _HELPER_CALL_RE.search("\n".join(pre[cand.first:cand.last + 1])):
+            continue
         built = _build_helper(cand, pre, step, fname, origin, func, decl_items, out)
         if built is None:
             continue
@@ -1891,6 +1898,291 @@ def _split_once(func, out, pre):
     return None
 
 
+# --- goto inlining ------------------------------------------------------------
+
+_TAIL_BAD_WORD_RE = re.compile(r"\b(goto|break|continue|case|default|else)\b")
+_TAIL_BANNER_RE = re.compile(r"^//\s*(\S+): split out of ")
+_TAIL_RETURN_STMT_RE = re.compile(r"^return\b.*;$")
+_TAIL_GOTO_REF_RE = re.compile(r"\bgoto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+_TAIL_CTRL_HEAD_RE = re.compile(r"^(?:if|while|for|switch)\b.*\)\s*$|^else\b")
+_TAIL_DECL_RE = re.compile(
+    r"^(?:const\s+|static\s+|volatile\s+|unsigned\s+|signed\s+|struct\s+|"
+    r"union\s+|enum\s+|class\s+)*[A-Za-z_]\w*\s*\**\s*([A-Za-z_]\w*)"
+    r"\s*(?:=|;|\[)")
+_TAIL_KEYWORDS = set("return goto if else for while do switch case default break "
+                     "continue nullptr true false NULL sizeof".split())
+TAIL_MAX = 20
+
+
+def _tail_strip_literals(s):
+    s = re.sub(r'"(?:[^"\\]|\\.)*"', '""', s)
+    return re.sub(r"'(?:[^'\\]|\\.)*'", "''", s)
+
+
+def _tail_net(line):
+    s = _tail_strip_literals(_code(line))
+    return s.count("{") - s.count("}")
+
+
+def _tail_regions(lines):
+    """Split ``lines`` at every helper banner, a banner opening its region."""
+    out = []
+    start = 0
+    for i, line in enumerate(lines):
+        if i and _TAIL_BANNER_RE.match(str(line)):
+            out.append((start, i))
+            start = i
+    out.append((start, len(lines)))
+    return out
+
+
+def _tail_depths(lines):
+    dep = []
+    d = 0
+    for line in lines:
+        dep.append(d)
+        d += _tail_net(line)
+    return dep
+
+
+def _tail_comment(line):
+    """True when ``line`` is a comment-only line (not blank)."""
+    s = str(line)
+    if "\x01" in s or "\x02" in s:
+        s = ida_lines.tag_remove(s)
+    return s.strip().startswith("//")
+
+
+def _tail_accepted(lines, first, last):
+    """Labels in ``[first, last)`` whose tail is a straight run to a return.
+
+    The tail is the run of lines after the label, at the label's own brace
+    depth, that stays at the label's indentation and ends with a ``return``.
+    """
+    dep = _tail_depths(lines[first:last])
+    res = []
+    for li in range(last - first):
+        c = _code(lines[first + li])
+        if not _LABEL_RE.match(c):
+            continue
+        name = c[:-1].strip()
+        d0 = dep[li]
+        i0 = None
+        tail = []
+        j = li + 1
+        ok = False
+        while j < last - first:
+            if len(tail) >= TAIL_MAX:
+                break
+            cj = _code(lines[first + j])
+            if not cj:
+                if _tail_comment(lines[first + j]):
+                    tail.append(first + j)   # copied with the tail
+                j += 1
+                continue
+            if _LABEL_RE.match(cj) or _TAIL_BAD_WORD_RE.search(cj) \
+                    or dep[j] < d0:
+                break
+            if cj.startswith("}") and dep[j] == d0:
+                break
+            ij = _indent(str(lines[first + j]))
+            if i0 is None:
+                i0 = ij
+            elif dep[j] == d0 and ij < i0:
+                break
+            tail.append(first + j)
+            if dep[j] == d0 and _TAIL_RETURN_STMT_RE.match(cj) and ij == i0:
+                ok = True
+                break
+            j += 1
+        if not ok or not tail:
+            continue
+        if any(re.search(r"\bgoto\b", _code(lines[k])) for k in tail):
+            continue
+        res.append(dict(name=name, li=first + li, tail=tail, d0=d0, i0=i0,
+                        first=first, last=last))
+    return res
+
+
+def _tail_block_span(lines, li, d0, a, b):
+    """``(open_index, close_index)`` of the block holding a label at depth d0."""
+    dep = _tail_depths(lines[a:b])
+    i = 0
+    for i in range(b - a):
+        if a + i == li:
+            break
+    h = None
+    for k in range(i, -1, -1):
+        if dep[k] == d0 - 1:
+            h = a + k
+            break
+    end = None
+    for k in range(i, b - a):
+        if dep[k] < d0:
+            end = a + k
+            break
+    if end is None:
+        end = b
+    return h, end
+
+
+def _tail_names(lines, idxs):
+    words = set()
+    for k in idxs:
+        words |= set(_IDENT_RE.findall(_tail_strip_literals(_code(lines[k]))))
+    return words - _TAIL_KEYWORDS
+
+
+def _tail_decl_index(lines, h, end, i0):
+    """name -> index of the first declaration of that name at the block's level."""
+    out = {}
+    if h is None:
+        return out
+    for i in range(h + 1, end):
+        c = _code(lines[i])
+        if not c or _indent(str(lines[i])) != i0:
+            continue
+        if re.match(r"^(return|goto|if|else|for|while|do|switch|case|default|"
+                    r"break|continue)\b", c):
+            continue
+        m = _TAIL_DECL_RE.match(c)
+        if m and m.group(1) not in _TAIL_KEYWORDS:
+            out.setdefault(m.group(1), i)
+    return out
+
+
+def _tail_top_statements(lines, idxs):
+    n = 0
+    d = 0
+    for j in idxs:
+        c = _code(lines[j])
+        d += _tail_net(lines[j])
+        if d == 0 and c.endswith((";", "}")):
+            n += 1
+    return n
+
+
+def _inline_gotos(lines):
+    """Replace ``goto L;`` by the tail it skips to, where that tail can be copied.
+
+    A label is inlined only when its tail is a straight run to a return, every
+    ``goto L;`` sits in the same region as the label, and the tail names no
+    local the destination block declares only after a jump could reach it.
+    Each inlined label is then dropped.  Anything the checks do not admit is
+    left with its ``goto`` untouched, so the function still reads correctly.
+    """
+    rg = _tail_regions(lines)
+    codes = [_code(l) for l in lines]
+
+    chosen = {}
+    for (a, b) in rg:
+        for x in _tail_accepted(lines, a, b):
+            name = x["name"]
+            pat = re.compile(r"\bgoto\s+%s\s*;" % re.escape(name))
+            refs = [i for i in range(a, b) if pat.search(codes[i])]
+            if not refs:
+                continue
+            if any(pat.search(codes[i]) for i in range(len(lines))
+                   if not (a <= i < b)):
+                continue               # a jump from another region
+            h, end = _tail_block_span(lines, x["li"], x["d0"], a, b)
+            decls = _tail_decl_index(lines, h, end, x["i0"])
+            # A name the tail itself declares at its own level is declared
+            # again by every copy of the tail, so a jump to the label
+            # cannot skip it: the copy brings its own declaration along.
+            tdecls = _tail_decl_index(lines, x["li"], x["tail"][-1] + 1,
+                                      x["i0"])
+            need = ((_tail_names(lines, x["tail"]) & set(decls))
+                    - set(tdecls))
+            if any(i <= decls[n] for n in need for i in refs):
+                continue               # a jump past the declaration it needs
+            if any(not (h < i < end) for n in need for i in refs):
+                continue               # a jump from outside that block
+            chosen[name] = (a, b, x)
+    if not chosen:
+        return lines
+
+    repl = {}
+    for i, l in enumerate(lines):
+        c = codes[i]
+        m = _GOTO_STMT_RE.match(c)
+        m2 = _COND_GOTO_RE.match(c)
+        if not (m or m2):
+            continue
+        name = m.group(1) if m else m2.group(2)
+        if name not in chosen:
+            continue
+        _a, _b, x = chosen[name]
+        tl = [lines[j] for j in x["tail"]]
+        pad = " " * _indent(str(l))
+        if m:
+            p = i - 1
+            while p >= 0 and not codes[p]:
+                p -= 1
+            ctrl = (p >= 0 and _indent(str(lines[p])) < _indent(str(l))
+                    and _TAIL_CTRL_HEAD_RE.match(codes[p]) is not None)
+            new = []
+            if ctrl and _tail_top_statements(lines, x["tail"]) > 1:
+                hp = " " * _indent(str(lines[p]))
+                new.append(hp + "{")
+                for s in tl:
+                    new.append(pad + " " * max(_indent(str(s)) - x["i0"], 0)
+                               + str(s).strip())
+                new.append(hp + "}")
+            else:
+                for s in tl:
+                    new.append(pad + " " * max(_indent(str(s)) - x["i0"], 0)
+                               + str(s).strip())
+            repl[i] = new
+        else:
+            cond = m2.group(1).strip()
+            new = [pad + "if ( %s )" % cond, pad + "{"]
+            for s in tl:
+                new.append(pad + "  " + " " * max(_indent(str(s)) - x["i0"], 0)
+                           + str(s).strip())
+            new.append(pad + "}")
+            repl[i] = new
+
+    drop = {x["li"] for (_a, _b, x) in chosen.values()}
+    out = []
+    for i, l in enumerate(lines):
+        if i in repl:
+            for s in repl[i]:
+                out.append(_Line(s, None))
+        elif i in drop:
+            continue
+        else:
+            out.append(l)
+    return out
+
+
+INLINE_PASSES = 6
+INLINE_GROWTH = 4
+
+
+def _fold_gotos(lines):
+    """Run the goto inliner until a pass finds nothing more to copy.
+
+    One pass only reaches the labels whose tail already ends in a
+    ``return``.  A label whose tail ends in ``goto M;`` becomes copyable
+    in the next pass, once ``M``'s tail has been pasted after it, so the
+    passes are repeated: that chains the copies and removes the long jump
+    chains.  The loop stops when a pass changes nothing, or when the body
+    has grown past ``INLINE_GROWTH`` times its pre-inline size, which
+    keeps a pathological chain from expanding without bound.
+    """
+    base = max(len(lines), 1)
+    cur = lines
+    for _ in range(INLINE_PASSES):
+        out = _drop_fallthrough_gotos(_inline_gotos(cur))
+        if [str(x) for x in out] == [str(x) for x in cur]:
+            return out
+        if len(out) > INLINE_GROWTH * base:
+            return cur               # would expand too far: keep the last
+        cur = out
+    return cur
+
+
 _FALLTHROUGH_GOTO_RE = re.compile(
     r"^if\s*\(\s*\w+\s*==\s*\d+\s*\)\s*goto\s+([A-Za-z_]\w*);\s*$")
 
@@ -1914,6 +2206,267 @@ def _drop_fallthrough_gotos(lines):
                 continue
         out.append(line)
     return out
+
+
+# --- colour tags for synthesised lines ---------------------------------------
+
+_T_ON = "\x01"
+_T_OFF = "\x02"
+_T_KW = " "           # SCOLOR_KEYWORD
+_T_SYM = "\t"         # SCOLOR_SYMBOL
+_T_NUM = "\x0c"       # SCOLOR_NUMBER
+_T_CMT = "\x0c"       # SCOLOR_CMT
+_T_TYPE = "\x17"      # SCOLOR_TYPE
+_T_LOC = "\x18"       # SCOLOR_TNUM: a local variable name
+_T_ARG = "!"          # SCOLOR_ARGNAME
+_T_DEM = "\x08"       # SCOLOR_DEMNAME
+_T_IMP = '"'          # SCOLOR_IMPNAME
+_T_STR = "\x19"       # string literal
+_T_GRP = "6"          # SCOLOR_SEMSPAN
+
+_T_KEYWORDS = set("""
+return goto if else for while do switch case default break continue
+nullptr true false NULL sizeof __cdecl __stdcall __thiscall __fastcall
+auto register volatile extern typedef struct union enum class public private
+protected new delete throw try catch const static signed unsigned
+""".split())
+
+_T_LIBC = set("""
+memset memcpy memmove memcmp strlen strcpy strncpy strcmp strncmp sprintf
+malloc calloc realloc free abs
+""".split())
+
+_T_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
+_T_GLOBAL_HINT_RE = re.compile(r"_(?:dword|byte|word|qword|str|ptr)_\d|[A-Z]{2,}\d+")
+_T_GLOBAL_PREFIX = ("g_", "Mso", "CMso", "IMso", "Shr", "Cursor_", "IDC_")
+
+_T_TOKEN_RE = re.compile(
+    r'"(?:[^"\\]|\\.)*"'                        # string literal
+    r"|'(?:[^'\\]|\\.)*'"                       # character literal
+    r"|0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*"     # number
+    r"|[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*"
+    r"|->|\+\+|--|<<=|>>=|==|!=|<=|>=|&&|\|\||<<|>>"
+    r"|[-+*/%&|^~!=<>?:;,.()\[\]{}]")
+
+_T_PROTO_RE = re.compile(
+    r"^(static\s+)?(.+?)\s+(__[a-z]+)\s+([A-Za-z_][A-Za-z0-9_:]*)\((.*)\)\s*$")
+
+_T_DECL_LINE_RE = re.compile(
+    r"^((?:const\s+|static\s+|volatile\s+|unsigned\s+|signed\s+|struct\s+|"
+    r"union\s+|enum\s+|class\s+)*[A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"(\*+)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*((?:\[[^\]]*\])*)\s*;\s*$")
+
+
+def _t_span(colour, text):
+    return _T_ON + colour + text + _T_OFF + colour
+
+
+def _t_kw(word):
+    return _t_span(_T_KW, word)
+
+
+def _t_sym(text):
+    return _t_span(_T_SYM, text)
+
+
+def _t_name(name):
+    return _T_ON + _T_GRP + _T_ON + name + _T_OFF + _T_GRP
+
+
+def _t_word(name):
+    return _T_ON + _T_GRP + _T_OFF + name + _T_OFF + _T_GRP
+
+
+def _t_global(name):
+    return (_T_ON + _T_GRP + _T_ON + _T_ON + _T_DEM + name
+            + _T_OFF + _T_DEM + _T_OFF + _T_GRP)
+
+
+def _t_import(name):
+    return (_T_ON + _T_GRP + _T_ON + _T_ON + _T_IMP + name
+            + _T_OFF + _T_IMP + _T_OFF + _T_GRP)
+
+
+def _t_libc(name):
+    return _t_span(_T_DEM, name)
+
+
+def _t_split_comment(text):
+    """``(code, comment)``, the comment starting at a ``//`` outside quotes."""
+    q = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if q is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == q:
+                q = None
+        elif ch in "\"'":
+            q = ch
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            return text[:i], text[i:]
+        i += 1
+    return text, ""
+
+
+def _t_next_char(text, at):
+    for ch in text[at:]:
+        if not ch.isspace():
+            return ch
+    return ""
+
+
+def _t_type_parts(type_text):
+    out = []
+    for word in type_text.split():
+        if word in _SCALARS or word in _T_KEYWORDS:
+            out.append(word)
+        else:
+            out.append(_t_word(word))
+    return " ".join(out)
+
+
+def _t_is_global(name):
+    if name in _T_LIBC:
+        return False
+    if _T_GLOBAL_HINT_RE.search(name):
+        return True
+    return name.startswith(_T_GLOBAL_PREFIX)
+
+
+def _tag_statement(text):
+    """Colour a synthesised statement line token by token."""
+    out = []
+    i = 0
+    n = len(text)
+    prev = ""
+    while i < n:
+        m = _T_TOKEN_RE.match(text, i)
+        if not m:
+            out.append(text[i])
+            i += 1
+            continue
+        tok = m.group(0)
+        i = m.end()
+        first = tok[0]
+        if first == '"' or first == "'":
+            out.append(_t_span(_T_STR, tok))
+        elif first.isdigit():
+            out.append(_t_span(_T_NUM, tok))
+        elif first.isalpha() or first == "_":
+            if tok in _T_KEYWORDS and tok != "sizeof":
+                out.append(_t_kw(tok))
+            elif tok == "sizeof":
+                out.append(_t_sym(tok))
+            elif tok in _SCALARS:
+                out.append(_t_span(_T_TYPE, tok))
+            elif prev in ("->", "."):
+                out.append(_t_sym(tok))
+            elif tok.startswith("LABEL_"):
+                out.append(_t_kw(tok))
+            elif (tok.isupper() and len(tok) > 2) or tok[:1].isdigit():
+                out.append(_t_kw(tok))         # a macro such as IDC_ARROW
+            elif tok.startswith("tag") and len(tok) > 3 and tok[3].isupper():
+                out.append(_t_span(_T_TYPE, tok))
+            elif tok in _T_LIBC:
+                out.append(_t_libc(tok))
+            elif _t_next_char(text, i) == "(":
+                out.append(_t_import(tok) if tok[:1].isupper()
+                           and not _t_is_global(tok) else _t_global(tok))
+            elif _t_is_global(tok):
+                out.append(_t_global(tok))
+            else:
+                out.append(_t_span(_T_LOC, tok))
+        else:
+            out.append(_t_sym(tok))
+        prev = tok
+    return "".join(out)
+
+
+def _tag_declaration(text, m):
+    pad = text[:len(text) - len(text.lstrip(" "))]
+    type_text = m.group(1).strip()
+    stars = m.group(2) or ""
+    name = m.group(3)
+    arr = m.group(4) or ""
+    first = type_text.split()[0]
+    outer = _T_TYPE if first.startswith("_") else _T_ARG
+    body = [_t_type_parts(type_text)]
+    if stars:
+        body.append(" " + stars + _t_name(name))
+    else:
+        body.append(" " + _t_name(name))
+    body.append(arr)
+    return (pad + _T_ON + outer + "".join(body) + _T_OFF + outer
+            + _t_sym(";"))
+
+
+def _tag_prototype(text, m):
+    pad = text[:len(text) - len(text.lstrip(" "))]
+    static, ret, cc, name, params = m.groups()
+    first = ret.split()[0]
+    outer = _T_TYPE if first.startswith("_") else _T_ARG
+    body = []
+    if static:
+        body.append(_t_kw("static") + " ")
+    body.append(_t_type_parts(ret) + " ")
+    body.append(_t_kw(cc) + " ")
+    body.append(_t_name(name))
+    body.append(_t_sym("("))
+    body.append(params)
+    body.append(_t_sym(")"))
+    return pad + _T_ON + outer + "".join(body) + _T_OFF + outer
+
+
+def _tag_line(text):
+    """``text`` with the colour tags Hex-Rays would have given it.
+
+    Only lines the split builds itself reach here: a line that carries an
+    original index is restored from the printed line instead.  Every form is
+    checked against ``tag_remove`` and falls back to plain text if it does not
+    hold, so a tag can never change what the line reads.
+    """
+    if not text or not text.strip():
+        return text
+    try:
+        tagged = _tag_line_inner(text)
+    except Exception:
+        return text
+    if tagged == text:
+        return text
+    try:
+        if ida_lines.tag_remove(tagged) != text:
+            return text
+    except Exception:
+        return text
+    return tagged
+
+
+def _tag_line_inner(text):
+    plain = ida_lines.tag_remove(text) if ("\x01" in text or "\x02" in text) \
+        else text
+    pad = plain[:len(plain) - len(plain.lstrip(" "))]
+    body = plain[len(pad):]
+    code, comment = _t_split_comment(body)
+    if not code.strip():
+        return pad + _t_span(_T_CMT, comment)
+    trail = ""
+    if comment:
+        trail = " " + _t_span(_T_LOC, comment)
+    stripped = code.strip()
+    if stripped in ("{", "}"):
+        return pad + _t_sym(stripped) + trail
+    m = _T_PROTO_RE.match(code.rstrip())
+    if m and not code.strip().endswith(";"):
+        return pad + _tag_prototype(code.rstrip(), m) + trail
+    m = _T_DECL_LINE_RE.match(code.rstrip())
+    if m:
+        return pad + _tag_declaration(code.rstrip(), m) + trail
+    lead = code[:len(code) - len(code.lstrip(" "))]
+    return pad + lead + _tag_statement(code.strip()) + trail
 
 
 def split_large_function(func, sv):
@@ -1956,13 +2509,12 @@ def split_large_function(func, sv):
         created += 1
 
     if created:
-        final = _drop_fallthrough_gotos(
-            [x for x in out if x is not None])
+        final = _fold_gotos([x for x in out if x is not None])
         sv.resize(len(final))
         for i, line in enumerate(final):
             src = getattr(line, "src", None)
             if src is None:
-                sv[i].line = line
+                sv[i].line = _tag_line(str(line))
             else:
                 sv[i].line = _restore_line(raw[src], _indent(line))
     return created
