@@ -232,6 +232,21 @@ except ImportError:
     cppfmt_calls = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(cppfmt_calls)
 
+# the split pass lives in its own sibling module, loaded the same way
+try:
+    import cppfmt_split
+except ImportError:
+    import importlib.util
+    import os
+
+    _spec = importlib.util.spec_from_file_location(
+        "cppfmt_split",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "cppfmt_split.py"),
+    )
+    cppfmt_split = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(cppfmt_split)
+
 # --- tuning -----------------------------------------------------------------
 
 #: Use the literal C++ arithmetic for the function-name offset
@@ -452,11 +467,17 @@ def callback(func):
     # Runs last, so casts inside text the passes above produced are included.
     cppfmt_calls.normalize_casts(func, sv)
 
+    # --- heavy-function splitting (added pass) ---
+    # Runs last, because it rewrites the printed text: the address tags the
+    # per-call rewriting below relies on must already have been consumed.
+    # Both exits of this function call it.
+
     finder = CallFinder()
     finder.apply_to(func.body, None)
     nonvirtual_calls = finder.nonvirtual_calls
 
     if not nonvirtual_calls:
+        _split_heavy_function(func, sv)
         return 0
 
     # remember where each piece of the call lives in the treeitems vector;
@@ -879,7 +900,28 @@ def callback(func):
 
             lineidx += 1
 
+    _split_heavy_function(func, sv)
     return 0
+
+
+def _split_heavy_function(func, sv):
+    """Run the heavy-function splitter, guarding the plugin against failure.
+
+    The split pass rewrites the printed pseudocode text in place and returns
+    the number of helpers it created.  Whatever goes wrong inside it (an
+    unexpected pseudocode shape, a decompiler object that does not cooperate)
+    must not take the reformatter down with it, so every exception is reported
+    in the output window and swallowed.
+    """
+    if func is None or sv is None:
+        return 0
+    try:
+        return cppfmt_split.split_large_function(func, sv)
+    except Exception as exc:
+        ida_kernwin.msg(
+            "[HexRays-CppFormatter] split pass failed: %r\n" % (exc,)
+        )
+        return 0
 
 
 def _erase_line(sv, index):

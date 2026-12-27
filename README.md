@@ -5,7 +5,8 @@
 Entry point: `hexrays_cpp_reformatter.py` (IDA 9.5+ plugin).
 `hexrays_cpp_reformatter.cpp` is the upstream C++ original, kept for reference;
 IDA does not load it.  `cppfmt_calls.py` is a helper module of the Python port
-(method-call spelling and named casts); it holds no entry point of its own.
+(method-call spelling and named casts), and `cppfmt_split.py` (function
+splitting); neither holds an entry point of its own.
 
 ## Dependencies
 
@@ -44,7 +45,34 @@ implicit `this` moved into the receiver position instead of repeated;
 relation becomes `static_cast<>`, any other pointer conversion (and a pointer
 made from an integer) becomes `reinterpret_cast<>`; a cast to a non-pointer
 type such as `(char)v9` is left alone; and a cast of the receiver that the
-method-call pass just made redundant is dropped.
+method-call pass just made redundant is dropped;
+* function splitting - a function whose body has heavy nested `if` structure,
+several `return` exits and/or a long block of local declarations is cut into
+several functions, with *logically simple* results as the primary criterion.
+Each extracted region becomes a `static int <name>_partN(...)`-style helper
+(`int __cdecl`), placed after the caller, that returns a status code:
+`0` to continue, and one action code per distinct exit of the moved region.
+The caller then dispatches on that code with a flat run of one-line tests
+(`if ( st_partN == 1 ) return 0;`, `if ( st_partN == 2 ) goto L;`).  Locals
+used only inside the region move into the helper; locals shared with the rest
+of the function are passed by value (scalars read-only) or by reference
+(`T &x`, `T (&x)[N]`, pointers as `T *&x`).  A `goto` that only falls through
+to the label printed on the very next line is dropped.  A region is only
+extracted when it is *calm on its own*: fewer than `HOT_LINES` statements,
+brace nesting under `INDENT_LIMIT` and fewer than `HOT_RETURNS` exits, so the
+helper that appears is simple regardless of how hot the caller still is.  When
+no calm region is left the pass stops instead of moving the complexity into a
+helper.  The same three limits are then re-applied to the emitted helper text,
+which is longer than the run it was cut from (the declarations that move in and
+the status `return`s that replace the `goto`s are not in the run), and a
+candidate whose helper would exceed any of them is dropped like any other.
+helper.  A member function is split the same way: its class cannot be left as a
+`::` qualification on the free helper, so it is folded into the helper name
+(`CFoo_Bar_partN`), and the object pointer Hex-Rays prints as `this` is renamed
+inside the helper (`this_`, or `this__` when the run already uses `this_`).
+See `cppfmt_split.py` for the splitter; it is a sibling helper module of the
+Python port (function splitting), loaded the same way as `cppfmt_calls.py` and
+holding no entry point of its own.
 
 Implementation notes, including the documented deviations from the C++ source,
 are in the module docstring at the top of `hexrays_cpp_reformatter.py`.

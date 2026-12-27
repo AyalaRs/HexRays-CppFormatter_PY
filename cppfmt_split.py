@@ -1,0 +1,1968 @@
+"""Structural splitting of large Hex-Rays functions into helper functions.
+
+Third pass module of the plugin, next to ``cppfmt_calls.py``.  Like every
+other pass it works on the printed pseudocode only
+(``cfunc_t.get_pseudocode()`` / ``sv[i].line``): no ctree node is mutated and
+nothing is re-printed by Hex-Rays.  A working line remembers the printed line
+it was printed from, so the colour tags are spliced back from that original
+around whatever indentation the pass settled on; only text the pass builds
+itself is plain.
+
+What it does
+------------
+
+When the printed body of a function is "hot" - many statements, deeply
+nested ``if`` blocks, a long declaration block of locals (the long-lived
+``stack_ctx`` style frame), or many ``return`` exits - the pass extracts a
+run of consecutive statements into a new helper function and leaves one call
+behind::
+
+    // caller, before                        // caller, after
+    if ( MsoOffice_dword_309C271C == 0 )     if ( MsoOffice_dword_309C271C == 0 )
+    {                                        {
+      ... 100 statements ...                   {
+                                                 int st = MsoFInitOffice_part1(...);
+                                                   ...
+                                                 if ( st == 1 ) goto LABEL_52;
+                                                 if ( st == 2 ) return 0;
+                                               }
+      ...                                      ...
+    }                                        }
+
+and, appended after the caller's closing brace::
+
+    // MsoFInitOffice_part1: split out of MsoFInitOffice (0x306C1E11) by HexRays-CppFormatter.
+    //   actions: 1 = goto LABEL_52, 2 = return 0
+    int __cdecl MsoFInitOffice_part1(TYPE *pX, int &counter)
+    {
+      _BYTE abyDibBits[288];        // moved here: used only by this part
+      ...
+      if ( !something ) {
+        SetLastError(0xE0040001);
+        return 1;                   // was: goto LABEL_52;
+      }
+      ...
+      return 0;                     // fell through
+    }
+
+Parameters use C++ spellings so the moved statements stay textually intact:
+a local the region only reads is a by-value parameter, one it writes is a
+reference parameter (``T &x``), and an array local is a reference to the
+array (``T (&x)[N]``) so ``sizeof(x)`` still works.  A local that the region
+uses and nothing else in the caller uses is *moved* into the helper as its
+own declaration instead, which is what actually shortens a long declaration
+block.  A caller argument used by the region becomes a parameter the same
+way.
+
+Pure ``return`` / ``goto`` exits
+--------------------------------
+
+A region may contain ``return <literal>;`` and ``goto LABEL;`` as long as the
+label is not defined inside the region.  In that case the helper returns an
+``int`` status: status 0 falls through, every distinct action (a ``goto``
+target, or a returned literal) gets its own status number, and the call site
+dispatches on it, as shown above.  ``return`` with a computed expression is
+left alone here except for the simple last-run case: when the region ends the
+caller's body, holds no ``goto`` and every ``return`` in it returns the same
+text, the helper simply inherits the caller's return type and the call site
+becomes ``return helper(...);``.
+
+Restrictions (a region is only extracted when all of them hold)
+---------------------------------------------------------------
+
+* it is a run of complete statements at one indentation level, so no brace,
+  label or ``if``/``else`` pair is cut in half;
+* it defines no label, contains no ``case``/``default``, and every
+  ``break``/``continue`` in it is enclosed by a loop (or switch) that lies
+  entirely inside the region;
+* the caller keeps at least one statement outside the run, and the number of
+  parameters fits :data:`MAX_PARAMS`;
+* no local the region touches is one whose declaration the pass cannot read
+  (a function pointer, for instance), and no ``sizeof`` is applied to a local
+  array that would have to be passed by value.
+
+A member function (``int __thiscall CFoo::Bar(...)``) is split the same way.
+Its class cannot stay as a ``::`` qualification on a free helper, so it is
+folded into the helper name (``CFoo_Bar_part1``); the comment above the helper
+still names the member it came from.  Hex-Rays prints the object pointer of a
+``__thiscall`` function as a parameter called ``this``, which is a keyword and
+so cannot name a parameter of the helper: inside the helper it is renamed
+(``this_``, or ``this__`` when the run already uses ``this_``), while the call
+site keeps passing the caller's own name.
+
+Selection
+---------
+
+Only a calm run is extracted: one whose own statement count stays under
+``HOT_LINES``, whose own brace nesting stays under ``INDENT_LIMIT`` and which
+holds fewer than ``HOT_RETURNS`` exits.  A run that is itself hot is never
+promoted to a helper -- doing so would just move the complexity into another
+function -- so the pass stops instead of creating one.
+
+Among the calm candidates the run needing fewest parameters is preferred
+(:data:`SOFT_PARAMS` and twice that split the candidates into three tiers),
+and within a tier the one holding the most statements, so the caller gets
+shortest soonest.  The pass repeats (up to :data:`MAX_SPLITS` helpers per call)
+until the body is no longer hot or no calm run is left.
+
+The candidate actually emitted is checked as text before the host is touched:
+its braces, parentheses and brackets must balance, it must do more than repeat
+the declarations it moved, it may name no host local it was not passed, and
+it must still be calm once the declarations that moved in and the status
+``return``s that replaced the ``goto``s are counted.
+A candidate that fails any of these is skipped in favour of the next one.
+"""
+
+import bisect
+import re
+
+import ida_lines
+
+# --- tuning ------------------------------------------------------------------
+
+#: A body line indented deeper than this many levels makes the function hot.
+INDENT_LIMIT = 7
+
+#: More statement lines than this makes the body "large".
+HOT_LINES = 45
+
+#: More locals than this is a long-lived stack frame.
+HOT_LOCALS = 20
+
+#: More ``return`` statements than this is a multi-exit function.
+HOT_RETURNS = 4
+
+#: Smallest run worth moving into a helper, in statement lines.
+MIN_EXTRACT_STMTS = 6
+
+#: Largest run moved into one helper, in statement lines.
+MAX_EXTRACT_STMTS = 120
+
+#: Helpers created for one function in one call of the pass.
+MAX_SPLITS = 8
+
+#: ``MAX_SPLITS`` is a readability limit rather than the binding constraint:
+#: once it is raised past about 16 the pass starts spending its budget on
+#: lower-ranked runs.  Measured over 9 hot functions of this corpus, 8 and 16
+#: helpers per call each need at most ``SOFT_PARAMS`` parameters, while 32
+#: helpers reach 18 parameters (27 of 130 helpers over ``SOFT_PARAMS``).
+#: When a body is still hot after the loop, its remaining complexity comes from
+#: runs the candidate rules reject (labels, goto targets, case bodies).
+
+#: A run needing at most this many parameters is preferred.
+SOFT_PARAMS = 6
+
+#: No run needing more parameters than this is ever taken.
+MAX_PARAMS = 18
+
+#: After a split the caller must still hold at least this many statement lines,
+#: so a function that is hot only by length does not collapse into a wrapper
+#: that merely calls the helper just cut out of it.
+MIN_KEEP_STMTS = 8
+
+#: ... and at least this fraction of the original body, for the same reason.
+KEEP_FRACTION = 0.25
+
+_CALL_CONVS = ("__stdcall", "__cdecl", "__thiscall", "__fastcall", "__usercall",
+               "__vectorcall", "__clrcall", "__swiftcall")
+
+#: A parameter may not carry one of these names into emitted C++.  Hex-Rays
+#: spells the ``this`` pointer of a ``__thiscall`` function as a plain
+#: parameter called ``this``; a free helper that takes that pointer needs a
+#: legal name, so the split pass renames it for the helper only.
+_CXX_KEYWORDS = frozenset("""
+alignas alignof and and_eq asm auto bitand bitor bool break case catch char
+class compl const constexpr const_cast continue decltype default delete do
+double dynamic_cast else enum explicit export extern false float for friend
+goto if inline int long mutable namespace new noexcept not not_eq nullptr
+operator or or_eq private protected public register reinterpret_cast return
+short signed sizeof static static_assert static_cast struct switch template
+this thread_local throw true try typedef typeid typename union unsigned using
+virtual void volatile wchar_t while xor xor_eq
+""".split())
+
+_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*:\s*$")
+_GOTO_RE = re.compile(r"\bgoto\s+([A-Za-z_][A-Za-z0-9_]*)")
+_RETURN_RE = re.compile(r"^return\s*(.*?);\s*$")
+_LITERAL_RE = re.compile(
+    r"^(?:-?(?:0x[0-9A-Fa-f]+|\d+)[uUlL]*|true|false|nullptr|NULL)$")
+_KEYWORD_RE = re.compile(r"^(if|else|for|while|do|switch)\b")
+_SWITCH_LABEL_RE = re.compile(r"^(case\b|default\s*:)")
+_BREAK_RE = re.compile(r"^(break|continue)\b")
+_RETURN_WORD_RE = re.compile(r"\breturn\b")
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_GOTO_STMT_RE = re.compile(r"^goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$")
+_COND_GOTO_RE = re.compile(
+    r"^if\s*\((.*)\)\s*goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$")
+
+_FNPTR_DECL_RE = re.compile(
+    r"\(\s*(?:__[A-Za-z0-9_]+\s+)?\*+\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\(")
+_TYPE_TEXT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_:\s\*]*$")
+_WRITE_TAIL = (
+    r"(?:[+\-*/%&|^]|<<|>>)?=(?!=)|\+\+|--")
+_QUALIFIERS = ("const", "volatile", "unsigned", "signed", "struct", "class",
+               "enum", "union")
+_SCALARS = set("""
+void bool char wchar_t short int long float double signed unsigned
+_BYTE _WORD _DWORD _QWORD BYTE WORD DWORD QWORD INT8 INT16 INT32 INT64 UINT8
+UINT16 UINT32 UINT64 __int8 __int16 __int32 __int64 __int128 size_t ssize_t
+int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t
+HRESULT LRESULT WPARAM LPARAM HANDLE HINSTANCE HWND HBITMAP HGDIOBJ HMENU
+HFONT HPEN HBRUSH HICON HDC DWORD_PTR ULONG_PTR LONG_PTR ULONG LONG UINT USHORT
+SHORT WORD _BOOL DWORD32 DWORD64 BOOL WCHAR CHAR
+""".split())
+
+
+# --- small text helpers ------------------------------------------------------
+
+def _indent(text):
+    return len(text) - len(text.lstrip(" "))
+
+
+class _Line(str):
+    """A working line that remembers the printed line it came from.
+
+    The pass works on plain text, since colour tags would corrupt its
+    delimiter counting, but a line it only re-indents, or leaves alone,
+    should still come out coloured.  ``src`` is the index of the original in
+    the printed vector; text the pass builds itself has ``src`` set to
+    ``None`` and is written back plain.
+    """
+
+    __slots__ = ("src",)
+
+    def __new__(cls, text, src=None):
+        line = str.__new__(cls, text)
+        line.src = src
+        return line
+
+    def rstrip(self, chars=None):
+        return _Line(str.rstrip(self, chars), self.src)
+
+
+def _restore_line(raw, indent):
+    """``raw`` with its indentation replaced by ``indent``, tags kept.
+
+    The tags in front of the first plain character stay in front of the new
+    indentation and the rest of the line is copied from the old indentation
+    on, so every colour span and address overlay of the original survives.
+    A line whose plain text is empty carries only address overlays: there is
+    no text to indent, and it is returned unchanged.
+    """
+    plain = ida_lines.tag_remove(raw)
+    if not plain:
+        return raw
+    old = _indent(plain)
+    if old:
+        head = raw[:ida_lines.tag_advance(raw, 1) - 1]
+        tail = raw[ida_lines.tag_advance(raw, old):]
+    else:
+        head, tail = "", raw
+    return head + " " * indent + tail
+
+
+_CODE_CACHE = {}
+
+
+def _code(text):
+    """The line up to a trailing ``//`` comment, stripped.
+
+    The candidate search calls this for every line of every candidate run, so
+    the split is memoised: the lines are plain strings and the result depends
+    on nothing else.  The cache is cleared when it grows past the largest body
+    the pass handles, so a long IDA session does not keep growing it.
+    """
+    got = _CODE_CACHE.get(text)
+    if got is None:
+        got = text.split("//", 1)[0].strip()
+        if len(_CODE_CACHE) > 20000:
+            _CODE_CACHE.clear()
+        _CODE_CACHE[text] = got
+    return got
+
+
+def _next_ne(pre, i, last):
+    """Index of the first non-blank line in ``[i, last)``, or None."""
+    j = i
+    while j < last:
+        if pre[j].strip():
+            return j
+        j += 1
+    return None
+
+
+_OP_START_RE = re.compile(
+    r"^(?:&&|\|\||->|<<|>>|==|!=|<=|>=|[-+*/%&|^?:,.])")
+
+
+def _balance_delta(code):
+    """Net count of ``(`` / ``[`` against ``)`` / ``]`` in ``code``.
+
+    String and character literals are skipped: a parenthesis or bracket that
+    sits inside one is text, not structure.  Comments are already gone because
+    callers pass the result of ``_code``.
+    """
+    delta = 0
+    i = 0
+    n = len(code)
+    quote = None
+    while i < n:
+        ch = code[i]
+        if quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch == '"' or ch == "'":
+            quote = ch
+        elif ch == "(" or ch == "[":
+            delta += 1
+        elif ch == ")" or ch == "]":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _stmt_end(pre, i, last):
+    """Index of the last physical line of the statement starting at ``i``.
+
+    A statement covers the header line plus every continuation line that is
+    still needed to close its brackets, and, once the brackets are balanced,
+    any further line that carries on the expression with a leading operator.
+    A line that begins a statement block (``if``, ``else``, ``for``, ``while``,
+    ``do``, ``switch``) is never treated as needing an operator continuation:
+    the line after such a header is its body, and the body may itself begin
+    with a unary operator.
+    """
+    code = _code(pre[i])
+    depth = _balance_delta(code)
+    standalone = bool(_KEYWORD_RE.match(code)) or bool(_LABEL_RE.match(code))
+    k = i
+    while k < last:
+        if depth > 0:
+            j = _next_ne(pre, k + 1, last)
+            if j is None:
+                break
+            k = j
+            code = _code(pre[k])
+            depth += _balance_delta(code)
+            continue
+        if standalone or code.endswith((";", "{", "}", ":")):
+            break
+        j = _next_ne(pre, k + 1, last)
+        if j is None:
+            break
+        nxt = _code(pre[j])
+        if not _OP_START_RE.match(nxt):
+            break
+        k = j
+        code = nxt
+        depth += _balance_delta(code)
+    return k
+
+
+def _balanced(pre, first, last):
+    """True when lines ``first..last`` carry no open or negative bracket."""
+    depth = 0
+    for k in range(first, last + 1):
+        depth += _balance_delta(_code(pre[k]))
+        if depth < 0:
+            return False
+    return depth == 0
+
+
+def _ident_tail(text):
+    """``(name, array_suffix, start_of_name)`` for a declarator, or None."""
+    m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(\[[^\]]*\])?\s*$", text)
+    if not m:
+        return None
+    return m.group(1), (m.group(2) or ""), m.start()
+
+
+_WRITTEN_CACHE = {}
+
+
+def _written(text, name):
+    """True when ``text`` stores into ``name`` itself (not through it).
+
+    Called once per identifier token of every line of the body, so the
+    result is memoised per line: a line's set of written names depends on
+    nothing but the line.  ``None`` in the cache records a line with no
+    store at all, which is the common case and skips the regex compile.
+    """
+    key = text
+    got = _WRITTEN_CACHE.get(key)
+    if got is None:
+        got = _written_names(text)
+        if len(_WRITTEN_CACHE) > 20000:
+            _WRITTEN_CACHE.clear()
+        _WRITTEN_CACHE[key] = got
+    return name in got
+
+
+_WRITTEN_NAMES_RE = re.compile(
+    r"(?<![\w.>])(?<!\*)([A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"(?:[+\-*/%&|^]=(?!=)|<<=|>>=|=(?!=)|\+\+|--)|"
+    r"(?<![\w.>])(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)\b")
+
+
+def _written_names(text):
+    """The set of plain names ``text`` stores into directly."""
+    names = set()
+    for m in _WRITTEN_NAMES_RE.finditer(text):
+        names.add(m.group(1) or m.group(2))
+    for m in re.finditer(r"(?<![\w.>])&\s*([A-Za-z_][A-Za-z0-9_]*)\b", text):
+        names.add(m.group(1))   # address taken: the callee may write through it
+    return names
+
+
+def _mentions(text, name):
+    """True when ``name`` occurs in ``text`` as a plain identifier."""
+    return re.search(r"(?<![\w.>])" + re.escape(name) + r"\b", text) is not None
+
+def _param_name(name, taken):
+    """A legal, unused parameter name for ``name``."""
+    if name not in _CXX_KEYWORDS:
+        return name
+    cand = name + "_"
+    while cand in _CXX_KEYWORDS or cand in taken:
+        cand += "_"
+    return cand
+
+
+def _rename_ident(code, old, new):
+    """Rename bare identifier ``old`` to ``new`` in one code line.
+
+    String and character literals keep their text, and a member access
+    (``x.old`` / ``x->old``) is left alone: only the plain identifier is the
+    parameter.
+    """
+    out, i, n = [], 0, len(code)
+    prev = ""            # last character emitted, ignoring spaces
+    while i < n:
+        ch = code[i]
+        if ch in "\"'":
+            j = i + 1
+            while j < n:
+                if code[j] == "\\":
+                    j += 2
+                    continue
+                if code[j] == ch:
+                    j += 1
+                    break
+                j += 1
+            out.append(code[i:j])
+            prev = ch
+            i = j
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i
+            while j < n and (code[j].isalnum() or code[j] == "_"):
+                j += 1
+            word = code[i:j]
+            member = prev == "." or (prev == ">" and
+                                     "".join(out).rstrip().endswith("->"))
+            out.append(word if (word != old or member) else new)
+            prev = word[-1]
+            i = j
+            continue
+        out.append(ch)
+        if not ch.isspace():
+            prev = ch
+        i += 1
+    return "".join(out)
+
+
+def _rename_line(line, renames):
+    """Apply the parameter renames to one body line, keeping its comment."""
+    pos = line.find("//")
+    head, tail = (line, "") if pos < 0 else (line[:pos], line[pos:])
+    for old, new in renames.items():
+        head = _rename_ident(head, old, new)
+    return head + tail
+
+
+def _split_top_level(text):
+    parts, depth, cur = [], 0, []
+    for ch in text:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def _is_scalar_type(atype):
+    """True for a type that is cheap and harmless to pass by value."""
+    if "*" in atype or "(" in atype or "[" in atype:
+        return True                       # pointers are passed by value
+    toks = [t for t in atype.replace("&", " ").split()
+            if t not in _QUALIFIERS]
+    if not toks:
+        return False
+    return all(t in _SCALARS for t in toks)
+
+
+# --- function header / body --------------------------------------------------
+
+def _find_body(pre):
+    """``(open_idx, close_idx)`` of the function body's outer braces."""
+    open_idx = -1
+    for i in range(len(pre)):
+        if pre[i].strip() == "{" and _indent(pre[i]) == 0:
+            open_idx = i
+            break
+    if open_idx < 0:
+        return -1, -1
+    for i in range(open_idx + 1, len(pre)):
+        if _indent(pre[i]) == 0 and pre[i].strip().startswith("}"):
+            return open_idx, i
+    return -1, -1
+
+
+def _header_text(pre, open_idx):
+    """The prototype lines directly above the opening brace, joined."""
+    parts = []
+    k = open_idx - 1
+    while k >= 0:
+        s = pre[k].strip()
+        if not s or s.startswith("//") or s.startswith("#"):
+            break
+        parts.insert(0, s)
+        k -= 1
+    return " ".join(parts)
+
+
+def _parse_header(header):
+    """``(name, return_type, [(type, name)], origin)`` from a prototype, or None.
+
+    ``name`` is the name the helpers are built on; ``origin`` is the name as
+    the caller spells it (a member function keeps its ``Class::`` prefix
+    there, since that is what the comment on the helper should name).
+    """
+    m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*$", header, re.S)
+    if not m:
+        return None
+    name = m.group(1)
+    ret = header[:m.start(1)].strip()
+    toks = [t for t in ret.split() if t not in _CALL_CONVS]
+    ret = " ".join(toks).strip()
+    # A member function is printed with its class between the return type and
+    # the name: ``int __thiscall CMsoToolbar::fnWndProc(...)``.  The helper is
+    # a free function, so the class cannot stay as a ``::`` qualification; it
+    # is folded into the helper name instead (``CMsoToolbar_fnWndProc_part1``)
+    # and the return type is what actually precedes it.
+    scope = ""
+    ms = re.search(r"((?:[A-Za-z_]\w*::)+)\s*$", ret)
+    if ms:
+        scope = ms.group(1)[:-2]
+        ret = ret[:ms.start(1)].strip()
+    if not ret or "(" in ret or "::" in ret or "<" in ret:
+        return None                            # template / unexpected type
+    args = []
+    inner = m.group(2).strip()
+    if inner and inner.replace(" ", "") != "void":
+        for item in _split_top_level(inner):
+            item = item.strip()
+            if not item:
+                continue
+            if "(" in item or "[" in item:
+                return None                    # fn pointer / array argument
+            tail = _ident_tail(item)
+            if tail is None:
+                return None
+            aname, arr, pos = tail
+            if arr:
+                return None
+            atype = item[:pos].strip()
+            if not atype:
+                return None
+            args.append((atype, aname))
+    origin = name
+    if scope:
+        origin = scope + "::" + name
+        name = scope.replace("::", "_") + "_" + name
+    return name, ret, args, origin
+
+
+def _parse_decl_line(text):
+    """``(type_text, name, array_suffix)`` for a plain declaration line."""
+    code = _code(text)
+    if not code.endswith(";"):
+        return None
+    code = code[:-1].strip()
+    if not code or "(" in code or "=" in code:
+        return None
+    if _KEYWORD_RE.match(code):
+        return None
+    tail = _ident_tail(code)
+    if tail is None:
+        return None
+    name, arr, pos = tail
+    atype = code[:pos].strip()
+    if not atype:
+        return None
+    if not _TYPE_TEXT_RE.match(atype):
+        return None
+
+    return atype, name, arr
+
+
+def _opaque_decl_name(text):
+    """The declared name of a function-pointer local, or None.
+
+    Hex-Rays prints such a local as ``int (__stdcall *name)(args);``: the name
+    sits inside the declarator, so :func:`_parse_decl_line` rejects the line.
+    The line is still a declaration and belongs to the declaration block.
+    """
+    code = _code(text)
+    if not code.endswith(";"):
+        return None
+    m = _FNPTR_DECL_RE.search(code)
+    if m is None:
+        return None
+    atype = code[:m.start()].strip()
+    if not atype or not _TYPE_TEXT_RE.match(atype):
+        return None
+    return m.group(1)
+
+
+def _declarations(pre, open_idx, close_idx):
+    """The declaration block right after the opening brace.
+
+    Returns ``(line_indices, items, opaque)``.  ``items`` holds the plain
+    declarations the pass can type; ``opaque`` holds the ``(line_idx, name)``
+    of declarations whose type it cannot express, such as a function-pointer
+    local.  Those lines still belong to the block: they end neither it nor
+    the body, and their names are reported so no run touching one is split.
+    """
+    line_indices, items, opaque = [], [], []
+    started = False
+    for i in range(open_idx + 1, close_idx):
+        s = pre[i].strip()
+        if not s:
+            continue
+        parsed = _parse_decl_line(s)
+        if parsed is None:
+            name = _opaque_decl_name(s)
+            if name is None:
+                if started:
+                    break
+                continue
+            started = True
+            line_indices.append(i)
+            opaque.append((i, name))
+            continue
+        started = True
+        atype, name, arr = parsed
+        line_indices.append(i)
+        items.append((i, atype, name, arr))
+    return line_indices, items, opaque
+
+
+
+
+# --- statement structure -----------------------------------------------------
+
+class _Unit(object):
+    """One statement of a block."""
+
+    __slots__ = ("head", "end", "kind", "braced", "body_first", "body_last",
+                 "has_else", "else_first", "else_last", "labels", "gotos",
+                 "returns", "breaks", "cases")
+
+    def __init__(self, head, end, kind="simple", braced=False,
+                 body_first=None, body_last=None):
+        self.head = head
+        self.end = end
+        self.kind = kind
+        self.braced = braced
+        self.body_first = body_first
+        self.body_last = body_last
+        self.has_else = False
+        self.else_first = None
+        self.else_last = None
+        self.labels = []
+        self.gotos = []
+        self.returns = []
+        self.breaks = False
+        self.cases = False
+
+    def is_loop_or_switch(self):
+        return self.kind in ("loop", "switch", "do")
+
+
+def _keyword(code):
+    m = _KEYWORD_RE.match(code)
+    return m.group(1) if m else None
+
+
+def _find_close(pre, open_idx, last, indent):
+    for i in range(open_idx + 1, last):
+        s = pre[i].strip()
+        if s and _indent(pre[i]) == indent and s.startswith("}"):
+            return i
+    return None
+
+
+def _branch(pre, start, last, indent):
+    """The branch starting at line ``start`` (after a header).
+
+    Returns ``(end, body_first, body_last, braced)``.
+    """
+    j = _next_ne(pre, start, last)
+    if j is None:
+        return start - 1, None, None, False
+    if _indent(pre[j]) == indent and pre[j].strip().startswith("{"):
+        close = _find_close(pre, j, last, indent)
+        if close is None:
+            return last - 1, j + 1, last, True
+        return close, j + 1, close, True
+    if _indent(pre[j]) > indent:
+        sub = _parse_unit(pre, j, last, _indent(pre[j]))
+        return sub.end, j, sub.end + 1, False
+    return start - 1, None, None, False
+
+
+def _parse_unit(pre, i, last, indent):
+    code = _code(pre[i])
+    if _LABEL_RE.match(code):
+        return _Unit(i, i, "label")
+    kw = _keyword(code)
+    if kw is None:
+        return _Unit(i, _stmt_end(pre, i, last), "simple")
+
+    head_end = _stmt_end(pre, i, last)
+    j = _next_ne(pre, head_end + 1, last)
+    if j is None:
+        return _Unit(i, head_end, "simple")
+
+    kind = "loop" if kw in ("for", "while", "do") else kw
+
+    if _indent(pre[j]) == indent and pre[j].strip().startswith("{"):
+        close = _find_close(pre, j, last, indent)
+        if close is None:
+            return _Unit(i, last - 1, kind, True, j + 1, last)
+        u = _Unit(i, close, kind, True, j + 1, close)
+        if kw == "do":
+            k = _next_ne(pre, close + 1, last)
+            if k is not None and _indent(pre[k]) == indent and \
+                    _code(pre[k]).startswith("while"):
+                u.end = _stmt_end(pre, k, last)
+            return u
+        if kw == "if":
+            k = _next_ne(pre, close + 1, last)
+            if k is not None and _indent(pre[k]) == indent and \
+                    _code(pre[k]).startswith("else"):
+                u.end, u.else_first, u.else_last, _b = \
+                    _branch(pre, _stmt_end(pre, k, last) + 1, last, indent)
+                u.has_else = True
+        return u
+
+    if _indent(pre[j]) > indent:
+        sub = _parse_unit(pre, j, last, _indent(pre[j]))
+        u = _Unit(i, sub.end, kind, False, j, sub.end + 1)
+        if kw == "if":
+            k = _next_ne(pre, sub.end + 1, last)
+            if k is not None and _indent(pre[k]) == indent and \
+                    _code(pre[k]).startswith("else"):
+                u.end, u.else_first, u.else_last, _b = \
+                    _branch(pre, _stmt_end(pre, k, last) + 1, last, indent)
+                u.has_else = True
+        if kw == "do":
+            k = _next_ne(pre, sub.end + 1, last)
+            if k is not None and _code(pre[k]).startswith("while"):
+                u.end = _stmt_end(pre, k, last)
+        return u
+
+    return _Unit(i, _stmt_end(pre, i, last), "simple")
+
+
+def _scan_block(pre, first, last, indent):
+    units = []
+    i = first
+    while i < last:
+        s = pre[i].strip()
+        if not s or _indent(pre[i]) != indent or s.startswith("}"):
+            i += 1
+            continue
+        u = _parse_unit(pre, i, last, indent)
+        if u.end < u.head:
+            u.end = u.head
+        units.append(u)
+        i = u.end + 1
+    return units
+
+
+def _body_indent(pre, first, last):
+    for i in range(first, last):
+        if pre[i].strip():
+            return _indent(pre[i])
+    return 0
+
+
+def _scan_flags(pre, u):
+    for k in range(u.head, u.end + 1):
+        code = _code(pre[k])
+        if not code:
+            continue
+        if _LABEL_RE.match(code):
+            u.labels.append(code.split(":", 1)[0])
+        m = _GOTO_RE.search(code)
+        if m:
+            u.gotos.append(m.group(1))
+        m = _RETURN_RE.match(code)
+        if m:
+            u.returns.append(m.group(1).strip())
+        if _BREAK_RE.match(code):
+            u.breaks = True
+        if _SWITCH_LABEL_RE.match(code):
+            u.cases = True
+
+
+def _collect_blocks(pre, first, last, indent, blocks):
+    """Parse every block of the body recursively: ``blocks`` gets
+    ``(units, indent)`` entries."""
+    units = _scan_block(pre, first, last, indent)
+    if not units:
+        return
+    for u in units:
+        _scan_flags(pre, u)
+    blocks.append((units, indent))
+    for u in units:
+        if u.braced and u.body_first is not None:
+            inner = _body_indent(pre, u.body_first, u.body_last)
+            if inner > indent:
+                _collect_blocks(pre, u.body_first, u.body_last, inner, blocks)
+        if u.has_else and u.else_first is not None:
+            inner = _body_indent(pre, u.else_first, u.else_last)
+            if inner > indent:
+                _collect_blocks(pre, u.else_first, u.else_last, inner, blocks)
+
+
+def _stmt_spans(pre, first, last):
+    """``(start, end)`` of each logical statement in ``[first, last]``.
+
+    A statement that Hex-Rays folded over several physical lines is one
+    statement, not one per line: the grouping comes from :func:`_stmt_end`, so
+    the counts here agree with the units the block parser builds.
+    """
+    spans = []
+    k = first
+    limit = last + 1
+    while k <= last:
+        if not pre[k].strip():
+            k += 1
+            continue
+        e = _stmt_end(pre, k, limit)
+        spans.append((k, e))
+        k = e + 1
+    return spans
+
+
+def _stmt_lines(pre, first, last):
+    n = 0
+    for (k, _e) in _stmt_spans(pre, first, last):
+        s = _code(pre[k])
+        if not s or s in ("{", "}", "else", "do") or s.startswith("}"):
+            continue
+        n += 1
+    return n
+
+
+def _returns_in(pre, first, last):
+    out = []
+    for (k, e) in _stmt_spans(pre, first, last):
+        text = " ".join(_code(pre[x]) for x in range(k, e + 1))
+        m = _RETURN_RE.match(text)
+        if m:
+            out.append(m.group(1).strip())
+    return out
+
+
+# --- hotness -----------------------------------------------------------------
+
+def _hot_reasons(pre, first, last, step, n_locals):
+    reasons = []
+    n_stmts = _stmt_lines(pre, first, last)
+    if n_stmts >= HOT_LINES:
+        reasons.append("%d statements" % n_stmts)
+    deepest = 0
+    for k in range(first, last + 1):
+        if pre[k].strip():
+            deepest = max(deepest, _indent(pre[k]))
+    levels = deepest // step if step else 0
+    if levels >= INDENT_LIMIT:
+        reasons.append("%d nesting levels" % levels)
+    if n_locals >= HOT_LOCALS:
+        reasons.append("%d locals" % n_locals)
+    n_ret = len(_returns_in(pre, first, last))
+    if n_ret >= HOT_RETURNS:
+        reasons.append("%d returns" % n_ret)
+    return reasons
+
+
+# --- candidates --------------------------------------------------------------
+
+class _Cand(object):
+    __slots__ = ("first", "last", "stmts", "indent", "params", "args",
+                 "moved", "status", "ret_type", "call_ret", "tier", "actions",
+                 "renames")
+
+    def __init__(self):
+        self.first = self.last = self.stmts = self.indent = 0
+        self.params = []
+        self.args = []
+        self.moved = []          # (atype, name, arr) declarations to move in
+        self.status = False      # helper returns an int status code
+        self.ret_type = "void"
+        self.call_ret = False
+        self.tier = 2
+        self.actions = []        # ("goto", label) / ("return", text)
+        self.renames = {}        # parameter name -> legal name inside the helper
+
+
+def _val_decl(atype, name):
+    return atype + name if atype.endswith("*") else "%s %s" % (atype, name)
+
+
+def _ref_decl(atype, name):
+    return atype + "&" + name if atype.endswith("*") else "%s &%s" % (atype, name)
+
+
+def _arr_ref_decl(atype, name, arr):
+    inner = arr.strip("[]").strip()
+    base = atype[:-1].strip() if atype.endswith("*") else atype
+    if atype.endswith("*"):
+        return "%s *(&%s)[%s]" % (base, name, inner)
+    return "%s (&%s)[%s]" % (atype, name, inner)
+
+
+class _Index(object):
+    """Per-body facts about the locals, computed once per split attempt."""
+
+    def __init__(self, pre, decl_items, arg_items, body_first, body_last,
+                 all_loops, all_switches, unreadable=()):
+        self.decls = decl_items
+        self.args = arg_items
+        self.all_loops = all_loops
+        self.all_switches = all_switches
+        self.unreadable = set(unreadable)
+        self.words = {}           # name -> list of (line, token kind)
+        self.uses = {}            # name -> sorted list of line indices
+        self.written = {}         # name -> sorted list of line indices that store
+        for (line_idx, atype, name, arr) in decl_items:
+            self.words[name] = []
+            self.written[name] = []
+            self.uses[name] = []
+        for (atype, name) in arg_items:
+            self.words.setdefault(name, [])
+            self.written.setdefault(name, [])
+            self.uses.setdefault(name, [])
+        for name in self.unreadable:
+            self.words.setdefault(name, [])
+            self.written.setdefault(name, [])
+            self.uses.setdefault(name, [])
+        names = set(self.words)
+        for k in range(body_first, body_last):
+            code = _code(pre[k])
+            if not code:
+                continue
+            for m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", code):
+                w = m.group(0)
+                if w not in names:
+                    continue
+                before = code[:m.start()].rstrip()
+                if before.endswith(".") or before.endswith("->"):
+                    continue          # a member, not the local of that name
+                self.uses[w].append(k)
+                if _written(code, w):
+                    self.written[w].append(k)
+        self.body_first = body_first
+        self.body_last = body_last
+        # Label names that a ``goto`` can land on: definition lines and the lines
+        # that jump to them.  ``case``/``default`` lines are not labels a ``goto``
+        # targets, so they are left out even though they end in a colon.
+        self.label_defs = {}
+        self.label_refs = {}
+        # ---- per-line facts the candidate search re-asks for every run ----
+        # A run of units is built and rejected thousands of times, and each
+        # acceptance test below walks its lines.  The line-level predicates do
+        # not depend on the run, so they are settled once here: the search
+        # then only has to ask which lines carry the feature.
+        # All four are built in line order, so a range query is a bisection.
+        self.cond_returns = []      # a ``return`` that is not a whole stmt
+        self.goto_at = {}           # line -> the label its ``goto`` names
+        self.bad_goto = []          # a goto form the pass cannot rewrite
+        self.bad_ret = []           # a ``return`` of a non-literal expression
+        self.ret_at = {}            # line -> the expression ``return`` yields
+        self.break_lines = []       # a line starting ``break`` / ``continue``
+        self.case_lines = []        # a line carrying ``case`` / ``default``
+        self.label_at = {}          # line index -> the plain label it defines
+        self.label_lines = []       # the lines in ``label_at``, in order
+        self.tokens = {}            # line index -> its identifiers (tuple)
+        for k in range(body_first, body_last):
+            code = _code(pre[k])
+            if not code:
+                continue
+            if _BREAK_RE.match(code):
+                self.break_lines.append(k)
+            if _SWITCH_LABEL_RE.match(code):
+                self.case_lines.append(k)
+            elif _LABEL_RE.match(code):
+                name = code.split(":", 1)[0]
+                self.label_at[k] = name
+                self.label_lines.append(k)
+                self.label_defs.setdefault(name, []).append(k)
+            for m in _GOTO_RE.finditer(code):
+                self.label_refs.setdefault(m.group(1), []).append(k)
+            if "return" in code and _RETURN_WORD_RE.search(code) \
+                    and not _RETURN_RE.match(code):
+                self.cond_returns.append(k)
+            m = _GOTO_STMT_RE.match(code)
+            label = m.group(1) if m else None
+            if label is None:
+                m = _COND_GOTO_RE.match(code)
+                if m:
+                    label = m.group(2)
+            if label is not None:
+                self.goto_at[k] = label       # a form the pass can rewrite
+            elif _GOTO_RE.search(code):
+                self.bad_goto.append(k)       # a goto form it cannot
+            else:
+                m = _RETURN_RE.match(code)
+                if m:
+                    expr = m.group(1).strip()
+                    if expr and not _LITERAL_RE.match(expr):
+                        self.bad_ret.append(k)
+                    else:
+                        self.ret_at[k] = expr
+        self.action_src = sorted(self.goto_at.keys() | self.ret_at.keys())
+        # A candidate asks, for every local and argument, whether it is used
+        # (or written) anywhere in its line range.  Bisection answers that in
+        # ``O(log n)`` with a Python-level call each time; the same data as one
+        # bit per line is a mask, and the whole question becomes one integer
+        # ``&`` against the range's own mask.  The masks are confined to the
+        # body, so a bit outside the range is a genuine use outside it.
+        self.use_bits = {}
+        self.write_bits = {}
+        # ``sizeof`` of an array local does not survive a reference parameter,
+        # so a run carrying one is rejected.  The test reads the run as one
+        # text because the pattern's ``\s*`` may cross a line break, and
+        # joining the run for every candidate is what that costs.  The body is
+        # joined once here instead and every match of each array local is
+        # recorded as the lines it spans, so a run only asks whether one of
+        # those spans lies wholly inside it.
+        self.sizeof_spans = {}
+        array_names = set()
+        for (line_idx, atype, name, arr) in decl_items:
+            if arr:
+                array_names.add(name)
+        if array_names:
+            offs = []
+            off = 0
+            for k in range(body_first, body_last):
+                offs.append(off)
+                off += len(_code(pre[k])) + 1
+            if off:
+                body_text = "\n".join(_code(pre[k])
+                                       for k in range(body_first, body_last))
+                pats = {}
+                for name in array_names:
+                    pats[name] = re.compile(
+                        r"\bsizeof\s*\(\s*" + re.escape(name) + r"\b")
+                spans = {}
+                for name in array_names:
+                    spans[name] = []
+                for m in re.finditer(r"\bsizeof", body_text):
+                    pos = m.start()
+                    start_line = body_first + bisect.bisect_right(offs, pos) - 1
+                    for name, pat in pats.items():
+                        hit = pat.match(body_text, pos)
+                        if hit:
+                            end_line = (body_first +
+                                        bisect.bisect_right(
+                                            offs, hit.end() - 1) - 1)
+                            spans[name].append((start_line, end_line))
+                self.sizeof_spans = spans
+        for name, lines in self.uses.items():
+            m = 0
+            for k in lines:
+                m |= 1 << k
+            self.use_bits[name] = m
+        for name, lines in self.written.items():
+            m = 0
+            for k in lines:
+                m |= 1 << k
+            self.write_bits[name] = m
+        # The parameter loop below asks the same three questions of every
+        # declaration in every candidate, so the answer is settled once here:
+        # each entry is (type, name, array rank, use mask, write mask, scalar).
+        self.decl_facts = [
+            (atype, name, arr,
+             self.use_bits.get(name, 0), self.write_bits.get(name, 0),
+             _is_scalar_type(atype))
+            for (line_idx, atype, name, arr) in decl_items]
+        self.arg_facts = [
+            (atype, name, self.use_bits.get(name, 0),
+             self.write_bits.get(name, 0), _is_scalar_type(atype))
+            for (atype, name) in arg_items]
+
+    def action_lines(self, first, last):
+        """The lines in ``first..last`` that carry an action, in line order."""
+        i = bisect.bisect_left(self.action_src, first)
+        out = []
+        while i < len(self.action_src) and self.action_src[i] <= last:
+            out.append(self.action_src[i])
+            i += 1
+        return out
+
+    def tokens_in(self, first, last, pre):
+        """The identifiers written on lines ``first..last``, as one set."""
+        out = set()
+        for k in range(first, last + 1):
+            got = self.tokens.get(k)
+            if got is None:
+                got = _IDENT_RE.findall(_code(pre[k]))
+                self.tokens[k] = got
+            out.update(got)
+        return out
+
+    def lines_in(self, seq, first, last):
+        """The entries of the sorted ``seq`` lying in ``first..last``."""
+        i = bisect.bisect_left(seq, first)
+        n = len(seq)
+        while i < n and seq[i] <= last:
+            yield seq[i]
+            i += 1
+
+    def any_in(self, seq, first, last):
+        """True when the sorted ``seq`` holds a line in ``first..last``."""
+        i = bisect.bisect_left(seq, first)
+        return i < len(seq) and seq[i] <= last
+
+    def window(self, first, last):
+        """The mask of the lines ``first..last`` inclusive."""
+        return ((1 << (last - first + 1)) - 1) << first
+
+def _build(pre, units, s, e, stmts, is_top, n_units, index, func_ret):
+    """Build a candidate from ``units[s..e]``, or None when not extractable."""
+    first = units[s].head
+    last = units[e].end
+
+    # A local whose declaration the pass cannot type (a function-pointer
+    # local) can neither become a parameter nor travel with the run: a run
+    # that touches one stays in the caller.
+    win = index.window(first, last)
+    for name in index.unreadable:
+        if index.use_bits.get(name, 0) & win:
+            return None
+
+    # A label may travel with the extracted run when no ``goto`` outside the
+    # run targets it: the helper body carries the label text along, and gotos to
+    # it from inside the run stay plain ``goto`` statements inside the helper.
+    # A label some outside goto needs has to stay behind in the caller.
+    for k in index.lines_in(index.label_lines, first, last):
+        name = index.label_at[k]
+        for r in index.label_refs.get(name, ()):
+            if r < first or r > last:
+                return None               # an outside goto needs this label
+        for r in index.label_defs.get(name, ()):
+            if r < first or r > last:
+                return None               # defined again outside the run
+
+    has_goto = False
+    has_break = False
+    has_case = False
+    rets = []
+    for u in units[s:e + 1]:
+        has_goto = has_goto or bool(u.gotos)
+        has_break = has_break or u.breaks
+        has_case = has_case or u.cases
+        rets.extend(u.returns)
+
+    # A ``case``/``default`` label is legal only inside a ``switch`` that the
+    # run also carries, so that the helper holds one complete switch.
+    if has_case:
+        for k in index.lines_in(index.case_lines, first, last):
+            ok = False
+            for (s1, s2) in index.all_switches:
+                if first <= s1 and s2 <= last and s1 <= k <= s2:
+                    ok = True
+                    break
+            if not ok:
+                return None
+
+    # ``_scan_flags`` only records a ``return`` that is a whole statement, so a
+    # conditional return has to be caught here: it cannot become a status code.
+    if index.any_in(index.cond_returns, first, last):
+        return None
+
+    # A ``break``/``continue`` needs a loop or switch the run carries whole.
+    if has_break:
+        for k in index.lines_in(index.break_lines, first, last):
+            ok = False
+            for (l1, l2) in index.all_loops:
+                if first <= l1 and l2 <= last and l1 <= k <= l2:
+                    ok = True
+                    break
+            if not ok:
+                return None
+    is_last_run = bool(is_top and e == n_units - 1)
+    call_ret = False
+    status = False
+    ret_type = "void"
+    actions = []
+
+    if has_goto or rets:
+        uniform_direct = (
+            bool(rets) and is_last_run and not has_goto
+            and len(set(rets)) == 1 and rets[0] and func_ret
+            and func_ret != "void")
+        if uniform_direct:
+            ret_type = func_ret
+            call_ret = True
+        else:
+            # The pass has already settled, per line, which lines carry a
+            # rewriteable ``goto`` or a literal ``return`` and which carry a
+            # form it cannot express, so the run only has to look at those
+            # lines instead of re-reading every line of the range.
+            if index.any_in(index.bad_goto, first, last) or \
+                    index.any_in(index.bad_ret, first, last):
+                return None
+            local_labels = set(
+                index.label_at[k]
+                for k in index.lines_in(index.label_lines, first, last))
+            for k in index.action_lines(first, last):
+                label = index.goto_at.get(k)
+                if label is not None:
+                    # A jump to a label the run carries stays a plain ``goto``
+                    # inside the helper; only a jump out becomes a status.
+                    if label in local_labels:
+                        continue
+                    act = ("goto", label)
+                else:
+                    act = ("return", index.ret_at[k])
+                if act not in actions:
+                    actions.append(act)
+            if actions:
+                status = True
+                ret_type = "int"
+            elif not has_goto:
+                return None
+
+    # ---- parameters and moved declarations ------------------------------
+    params, args, moved = [], [], []
+    for (atype, name, arr, bits, wbits, scalar) in index.decl_facts:
+        if not bits & win:
+            continue
+        if bits & ~win == 0:
+            moved.append((atype, name, arr))
+            continue
+        if arr:
+            # ``sizeof`` of the whole array does not survive as a reference,
+            # so such a run stays in the caller.
+            for (s_line, e_line) in index.sizeof_spans.get(name, ()):
+                if first <= s_line and e_line <= last:
+                    return None
+            params.append(_arr_ref_decl(atype, name, arr))
+            args.append(name)
+        elif wbits & win or not scalar:
+            params.append(_ref_decl(atype, name))
+            args.append(name)
+        else:
+            params.append(_val_decl(atype, name))
+            args.append(name)
+
+    for (atype, name, bits, wbits, scalar) in index.arg_facts:
+        if not bits & win:
+            continue
+        if wbits & win or not scalar:
+            params.append(_ref_decl(atype, name))
+        else:
+            params.append(_val_decl(atype, name))
+        args.append(name)
+
+    # ---- parameter names the helper cannot spell -------------------------
+    # Hex-Rays writes the ``this`` pointer of a ``__thiscall`` function as a
+    # parameter named ``this``.  A free helper has no such keyword, so the
+    # parameter is renamed inside the helper only: the call site still passes
+    # the caller's own name.  A name already used anywhere in the run is
+    # skipped, so an existing ``this_`` is never clobbered.
+    renames = {}
+    if any(name in _CXX_KEYWORDS for name in args):
+        taken = index.tokens_in(first, last, pre)
+        taken.update(args)
+        for i, name in enumerate(args):
+            if name not in _CXX_KEYWORDS:
+                continue
+            new = _param_name(name, taken)
+            taken.add(new)
+            renames[name] = new
+            params[i] = _rename_ident(params[i], name, new)
+
+    if len(params) > MAX_PARAMS:
+        return None
+
+    c = _Cand()
+    c.renames = renames
+    c.first, c.last, c.stmts = first, last, stmts
+    c.indent = _indent(pre[first])
+    c.params, c.args, c.moved = params, args, moved
+    c.status, c.ret_type, c.call_ret = status, ret_type, call_ret
+    c.actions = actions
+    c.tier = 0 if len(params) <= SOFT_PARAMS else (
+        1 if len(params) <= SOFT_PARAMS * 2 else 2)
+    return c
+
+# --- calmness ---------------------------------------------------------------
+
+def _brace_depths(pre):
+    """Per-line brace depth of the printed body.
+
+    Returns ``(before, peak)``: ``before[k]`` is the depth in force when line
+    ``k`` starts, ``peak[k]`` the deepest depth reached while scanning it, so
+    that a run's own nesting is ``max(peak[first..last]) - before[first]``.
+    Counting braces over the whole line would misread ``} else {`` as a net
+    loss, hence the character scan.
+    """
+    before = []
+    peak = []
+    depth = 0
+    for line in pre:
+        code = _code(line)
+        before.append(depth)
+        cur = depth
+        top = depth
+        for ch in code:
+            if ch == "{":
+                cur += 1
+                if cur > top:
+                    top = cur
+            elif ch == "}":
+                cur -= 1
+        peak.append(top)
+        depth = cur
+    return before, peak
+
+
+def _stmt_index(pre):
+    """Prefix tables of the statement and ``return`` counts of every range.
+
+    The candidate search asks for these two counts over tens of thousands of
+    overlapping ranges, so they are counted once here: entry ``i`` holds how
+    many statements (resp. returns) begin at or before line ``i``, and a range
+    is then two subtractions.  Statement starts and the ``return`` test follow
+    :func:`_stmt_spans`, so the counts agree with the range timings.
+    """
+    n = len(pre)
+    stmts = [0] * (n + 1)
+    rets = [0] * (n + 1)
+    k = 0
+    while k < n:
+        if not pre[k].strip():
+            stmts[k + 1] = stmts[k]
+            rets[k + 1] = rets[k]
+            k += 1
+            continue
+        e = _stmt_end(pre, k, n)
+        code = _code(pre[k])
+        add = 0 if (not code or code in ("{", "}", "else", "do")
+                    or code.startswith("}")) else 1
+        text = " ".join(_code(pre[x]) for x in range(k, e + 1))
+        radd = 1 if _RETURN_RE.match(text) else 0
+        base_s = stmts[k]
+        base_r = rets[k]
+        for x in range(k, e + 1):
+            stmts[x + 1] = base_s + add
+            rets[x + 1] = base_r + radd
+        k = e + 1
+    return stmts, rets
+
+
+def _calm(pre, cand, depths=None, counts=None):
+    """True when ``cand`` on its own is simple enough to become a helper.
+
+    The run is judged on what the helper would look like: statement count
+    against ``HOT_LINES``, its own brace nesting (not the caller's) against
+    ``INDENT_LIMIT`` and its exit count against ``HOT_RETURNS``.  A run that
+    fails any of these is not worth extracting, however small its parameter
+    list is.
+    """
+    before, peak = _brace_depths(pre) if depths is None else depths
+    stmts, rets = _stmt_index(pre) if counts is None else counts
+    first, last = cand.first, cand.last
+    own = max(peak[first:last + 1]) - before[first] if first <= last else 0
+    if own >= INDENT_LIMIT:
+        return False
+    if stmts[last + 1] - stmts[first] >= HOT_LINES:
+        return False
+    if rets[last + 1] - rets[first] >= HOT_RETURNS:
+        return False
+    return True
+
+
+
+def _candidates(pre, blocks, top_units, index, decl_items, arg_items, func_ret):
+    top_first = top_units[0].head if top_units else -1
+    top_last = top_units[-1].end if top_units else -1
+
+    total = sum(_stmt_lines(pre, u.head, u.end) for u in top_units)
+    min_keep = max(MIN_KEEP_STMTS, int(KEEP_FRACTION * total + 0.999))
+
+    #: ``_stmt_lines`` walks the unit's lines, so it is measured once per
+    #: unit: the run loop below adds it up O(n^2) times.
+    counts = {}
+    for units, _ind in blocks:
+        for u in units:
+            key = (u.head, u.end)
+            if key not in counts:
+                counts[key] = _stmt_lines(pre, u.head, u.end)
+
+    out = []
+    for units, _ind in blocks:
+        is_top = (units[0].head == top_first and units[-1].end == top_last)
+        n = len(units)
+        ucount = [counts[(u.head, u.end)] for u in units]
+        for s in range(n):
+            if units[s].kind == "label":
+                continue
+            stmts = 0
+            for e in range(s, n):
+                stmts += ucount[e]
+                if stmts > MAX_EXTRACT_STMTS:
+                    break
+                if stmts < MIN_EXTRACT_STMTS:
+                    continue
+                if units[e].kind == "label":
+                    break
+                if is_top and s == 0 and e == n - 1:
+                    continue
+                if total - stmts < min_keep:
+                    continue          # would leave the caller a wrapper
+                c = _build(pre, units, s, e, stmts, is_top, n, index, func_ret)
+                if c is not None:
+                    out.append(c)
+    # Only runs that a reader can take in at a glance qualify: a candidate
+    # that is itself hot (long, deeply nested or full of exits) would just
+    # move the problem into a helper.  When nothing calm is left the pass
+    # stops rather than create such a helper.
+    depths = _brace_depths(pre)
+    counts = _stmt_index(pre)
+    out = [c for c in out if _calm(pre, c, depths, counts)]
+    out.sort(key=lambda c: (c.tier, -c.stmts, c.first))
+    return out
+
+# --- emission ----------------------------------------------------------------
+
+def _next_index(lines, base):
+    used = set()
+    pat = re.compile(re.escape(base) + r"_part(\d+)\b")
+    for line in lines:
+        if not line:
+            continue
+        for m in pat.finditer(ida_lines.tag_remove(line)):
+            used.add(int(m.group(1)))
+    i = 1
+    while i in used:
+        i += 1
+    return i
+
+
+def _summary(pre, first, last, cand):
+    out = []
+    if cand.actions:
+        parts = []
+        for n, (kind, what) in enumerate(cand.actions, 1):
+            if kind == "goto":
+                parts.append("%d = goto %s" % (n, what))
+            elif what:
+                parts.append("%d = return %s" % (n, what))
+            else:
+                parts.append("%d = return" % n)
+        out.append("status: 0 = continue, " + ", ".join(parts))
+    calls = []
+    for k in range(first, last + 1):
+        for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+                             _code(pre[k])):
+            name = m.group(1)
+            if name in ("if", "while", "for", "switch", "return", "sizeof",
+                        "do", "else"):
+                continue
+            if name not in calls:
+                calls.append(name)
+    if calls:
+        out.append("calls: " + ", ".join(calls[:14]))
+    if not out:
+        out.append("%d statements" % _stmt_lines(pre, first, last))
+    return out
+
+
+def _helper_lines(hname, origin, origin_ea, ret_type, params, locals_text,
+                  body, summary):
+    out = ["",
+           "// %s: split out of %s (0x%08X) by HexRays-CppFormatter." %
+           (hname, origin, origin_ea)]
+    for line in summary:
+        out.append("//   " + line)
+    out.append("static %s __cdecl %s(%s)" % (ret_type, hname,
+                                          ", ".join(params) if params else "void"))
+    out.append("{")
+    out.extend(locals_text)
+    out.extend(body)
+    out.append("}")
+    return out
+
+
+def _action_code(cand, kind, what):
+    for n, (k, w) in enumerate(cand.actions, 1):
+        if k == kind and w == what:
+            return n
+    return None
+
+
+def _rewrite_exits(cand, body_lines):
+    """Replace goto/return lines of a status-mode helper by status returns.
+
+    A ``goto`` to a label the helper itself carries is left alone: only a jump
+    out of the run becomes a status code, and a conditional one keeps its test.
+    """
+    out = []
+    for line in body_lines:
+        code = _code(line)
+        pad = " " * _indent(line)
+        m = _GOTO_STMT_RE.match(code)
+        if m:
+            n = _action_code(cand, "goto", m.group(1))
+            if n is not None:
+                out.append("%sreturn %d;" % (pad, n))
+                continue
+            out.append(line)
+            continue
+        m = _COND_GOTO_RE.match(code)
+        if m:
+            n = _action_code(cand, "goto", m.group(2))
+            if n is not None:
+                out.append("%sif ( %s ) return %d;" % (pad, m.group(1), n))
+                continue
+            out.append(line)
+            continue
+        m = _RETURN_RE.match(code)
+        if m:
+            n = _action_code(cand, "return", m.group(1).strip())
+            if n is not None:
+                out.append("%sreturn %d;" % (pad, n))
+                continue
+        out.append(line)
+    return out
+
+
+def _call_lines(cand, hname):
+    pad = " " * cand.indent
+    args = ", ".join(cand.args)
+    if cand.call_ret:
+        return [pad + "return %s(%s);" % (hname, args)]
+    if not cand.status:
+        return [pad + "%s(%s);" % (hname, args)]
+    svar = "st_" + hname.rsplit("_", 1)[-1]
+    lines = [pad + "int %s = %s(%s);" % (svar, hname, args)]
+    for n, (kind, what) in enumerate(cand.actions, 1):
+        if kind == "goto":
+            lines.append(pad + "if ( %s == %d ) goto %s;" % (svar, n, what))
+        elif what:
+            lines.append(pad + "if ( %s == %d ) return %s;" % (svar, n, what))
+        else:
+            lines.append(pad + "if ( %s == %d ) return;" % (svar, n))
+    return lines
+
+
+# --- emitted-code verification -----------------------------------------------
+
+def _scan_balance(line, state):
+    """Advance ``state`` over one line and report whether it stayed sane.
+
+    ``state`` holds the running brace, paren and bracket depths.  Quotes and a
+    ``//`` comment are skipped, so a literal or a comment can neither hide nor
+    fake a delimiter.  A depth that goes negative means a close with no
+    opener, which is just as broken as an unclosed open.
+    """
+    depth, paren, brack = state
+    q = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if q is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == q:
+                q = None
+        elif ch in "\"'":
+            q = ch
+        elif ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren -= 1
+            if paren < 0:
+                return None
+        elif ch == "[":
+            brack += 1
+        elif ch == "]":
+            brack -= 1
+            if brack < 0:
+                return None
+        elif ch == ";" and paren == 0 and brack == 0:
+            pass
+        i += 1
+    return (depth, paren, brack)
+
+
+def _emitted_balanced(lines):
+    """True when every function in ``lines`` closes what it opened.
+
+    Braces must end at zero and never go negative.  Parentheses and brackets
+    may span lines, but they must be closed by the time the enclosing function
+    ends, so the depth is checked whenever a body closes.
+    """
+    state = (0, 0, 0)
+    for line in lines:
+        nxt = _scan_balance(line, state)
+        if nxt is None:
+            return False
+        was, state = state[0], nxt
+        if was > 0 and state[0] == 0 and (state[1] or state[2]):
+            return False
+    return state == (0, 0, 0)
+
+
+def _emitted_leaks(helper_lines, leaked):
+    """Host-local names spelled inside ``helper_lines``, if any.
+
+    A local that stayed in the host is not in scope in a free helper.  The
+    candidate already guarantees this through its use ranges; the check is the
+    independent confirmation of that guarantee on the text actually emitted.
+    """
+    if not leaked:
+        return ()
+    bad = set()
+    for line in helper_lines:
+        code = _code(line)
+        for m in _IDENT_RE.finditer(code):
+            w = m.group(0)
+            if w not in leaked:
+                continue
+            before = code[:m.start()].rstrip()
+            if before.endswith(".") or before.endswith("->"):
+                continue          # a member that happens to share the name
+            bad.add(w)
+    return tuple(sorted(bad))
+
+
+def _build_helper(cand, pre, step, fname, origin, func, decl_items, out):
+    """The helper text and the call that replaces the run, or None.
+
+    Nothing is written here: the caller verifies the pair and only then
+    applies it, so a run whose text does not hold together leaves the host
+    untouched.
+    """
+    body = []
+    for k in range(cand.first, cand.last + 1):
+        line = pre[k]
+        if cand.renames:
+            renamed = _rename_line(line, cand.renames)
+            if renamed != line:
+                line = renamed        # a rewritten line is written plain
+        cut = min(cand.indent, _indent(line))
+        if not line.strip():
+            body.append("")
+            continue
+        text = " " * step + line[cut:]
+        src = getattr(line, "src", None)
+        body.append(_Line(text, src) if src is not None else text)
+    if cand.status:
+        body = _rewrite_exits(cand, body)
+
+        tail = ""
+        for line in reversed(body):
+            if _code(line):
+                tail = _code(line)
+                break
+        if not tail.startswith("return"):
+            body.append(" " * step + "return 0;")
+
+    locals_text = []
+    for (atype, name, arr) in cand.moved:
+        locals_text.append(" " * step + _val_decl(atype, name) + arr + ";")
+    if locals_text:
+        locals_text.append("")
+
+    idx = _next_index(out, fname)
+    hname = "%s_part%d" % (fname, idx)
+    origin_ea = int(getattr(func, "entry_ea", 0) or 0)
+    helper = _helper_lines(hname, origin, origin_ea, cand.ret_type,
+                           cand.params, locals_text, body,
+                           _summary(pre, cand.first, cand.last, cand))
+    return hname, helper, _call_lines(cand, hname)
+
+
+_PLAIN_DECL_RE = re.compile(
+    r"^(?:const\s+|static\s+|volatile\s+)*"
+    r"(?:unsigned\s+|signed\s+|struct\s+|union\s+|enum\s+|class\s+)*"
+    r"[A-Za-z_]\w*\s*\**\s*[A-Za-z_]\w*\s*(?:\[[^\]]*\])?\s*;\s*$")
+_TRIVIAL_RET_RE = re.compile(
+    r"^return(?:\s+(?:\d+|0x[0-9A-Fa-f]+|-?\d+|true|false|NULL))?\s*;\s*$")
+
+
+def _emitted_degenerate(helper):
+    """True when ``helper`` holds no work of its own.
+
+    A run whose extracted text works out to nothing but the declarations it
+    moved and a bare status return gains a function without making the host
+    any simpler, so such a helper is not worth emitting.
+    """
+    started = False
+    for line in helper:
+        code = _code(line)
+        if not code:
+            continue
+        if code == "{":
+            started = True
+            continue
+        if code == "}":
+            break
+        if not started:
+            continue                  # the header and the leading comments
+        if _PLAIN_DECL_RE.match(code) or _TRIVIAL_RET_RE.match(code):
+            continue
+        return False
+    return True
+
+
+def _emitted_calm(helper):
+    """True when the emitted helper text is itself calm.
+
+    ``_calm`` judges the candidate run in the caller, where the declarations
+    moved into the helper are not counted against it yet and a ``goto`` is not
+    yet a status ``return``.  The helper that comes out can therefore hold more
+    statements or more exits than the run it was cut from, so the text is
+    checked here against the same three limits before it is written.
+    """
+    started = False
+    depth = 0
+    inner = []
+    for line in helper:
+        code = _code(line)
+        if not started:
+            if code == "{":
+                started = True
+            continue
+        if code == "}" and depth == 0:
+            break
+        depth += code.count("{") - code.count("}")
+        inner.append(line.rstrip())
+    if not inner:
+        return True
+    before, peak = _brace_depths(inner)
+    if max(peak) - before[0] >= INDENT_LIMIT:
+        return False
+    stmts, rets = _stmt_index(inner)
+    if stmts[len(inner)] >= HOT_LINES:
+        return False
+    if rets[len(inner)] >= HOT_RETURNS:
+        return False
+    return True
+
+# --- the pass ----------------------------------------------------------------
+
+def _split_once(func, out, pre):
+    """Extract one region.  Returns a description tuple, or None."""
+    open_idx, close_idx = _find_body(pre)
+    if open_idx < 0 or close_idx - open_idx < 10:
+        return None
+
+    parsed = _parse_header(_header_text(pre, open_idx))
+    if parsed is None:
+        return None
+    fname, func_ret, arg_items, origin = parsed
+
+    decl_idx, decl_items, opaque = _declarations(pre, open_idx, close_idx)
+    body_first = (max(decl_idx) + 1) if decl_idx else open_idx + 1
+    body_last = close_idx
+    if body_last <= body_first:
+        return None
+
+    step = _body_indent(pre, body_first, body_last)
+    if step <= 0 or step > 8:
+        return None
+
+    blocks = []
+    _collect_blocks(pre, body_first, body_last, step, blocks)
+    if not blocks:
+        return None
+    top_units = blocks[0][0]
+
+    reasons = _hot_reasons(pre, body_first, body_last - 1, step,
+                           len(decl_items))
+    if not reasons:
+        return None
+
+    unreadable = [name for (_i, name) in opaque]
+    all_loops = []
+    all_switches = []
+    for units, _ind in blocks:
+        for u in units:
+            if u.is_loop_or_switch():
+                all_loops.append((u.head, u.end))
+            if u.kind == "switch":
+                all_switches.append((u.head, u.end))
+    index = _Index(pre, decl_items, arg_items, body_first, body_last,
+                   all_loops, all_switches, unreadable)
+
+    cands = _candidates(pre, blocks, top_units, index, decl_items, arg_items,
+                        func_ret)
+    if not cands:
+        return None
+
+    # A candidate the extraction rules admit can still be one whose emitted
+    # text does not stand up: a delimiter the run was cut out of, or a host
+    # local the helper would name without being passed it.  The emitted text
+    # is therefore checked as a unit before it is written, and a candidate
+    # that fails is dropped in favour of the next one rather than emitted.
+    # A run that already reaches HOT_LINES statements once the declarations it
+    # moves in are counted cannot emit a calm helper: _build_helper prepends
+    # those declarations and _rewrite_exits only turns exits into status
+    # returns, so the helper body holds at least cand.stmts + len(moved)
+    # statements.  Skipping here only saves building the text; the full text
+    # check below still decides the rest.
+    for cand in cands:
+        if cand.stmts + len(cand.moved) >= HOT_LINES:
+            continue
+        built = _build_helper(cand, pre, step, fname, origin, func, decl_items, out)
+        if built is None:
+            continue
+        hname, helper, call = built
+
+        if not _emitted_balanced(helper):
+            continue
+        if _emitted_degenerate(helper):
+            continue
+
+        if not _emitted_calm(helper):
+            continue
+        if not _emitted_balanced(call):
+            continue
+        moved_names = set(name for (_a, name, _b) in cand.moved)
+        args_seen = set(cand.args)
+        leaked = set()
+        for (line_idx, atype, name, arr) in decl_items:
+            if name not in moved_names and name not in args_seen:
+                leaked.add(name)
+        if _emitted_leaks(helper, leaked):
+            continue
+
+        host = list(out)
+        for (line_idx, atype, name, arr) in decl_items:
+            if name in moved_names:
+                host[line_idx] = None
+        host[cand.first:cand.last + 1] = call
+        host.extend(helper)
+        if not _emitted_balanced([x for x in host if x is not None]):
+            continue
+
+        # ---- apply ------------------------------------------------------
+        out[:] = host
+        return (hname, len(cand.args), cand.stmts, cand.status, reasons)
+    return None
+
+
+_FALLTHROUGH_GOTO_RE = re.compile(
+    r"^if\s*\(\s*\w+\s*==\s*\d+\s*\)\s*goto\s+([A-Za-z_]\w*);\s*$")
+
+
+def _drop_fallthrough_gotos(lines):
+    """Drop a dispatch ``goto L;`` when ``L:`` is the very next line.
+
+    The status code then falls straight into the label, so the test only adds
+    noise to the caller (it was produced because the moved region really did
+    jump to that label, before the label followed the call).
+    """
+    pre = [ida_lines.tag_remove(x).strip() for x in lines]
+    out = []
+    for i, line in enumerate(lines):
+        m = _FALLTHROUGH_GOTO_RE.match(pre[i])
+        if m:
+            j = i + 1
+            while j < len(pre) and not pre[j]:
+                j += 1
+            if j < len(pre) and pre[j] == m.group(1) + ":":
+                continue
+        out.append(line)
+    return out
+
+
+def split_large_function(func, sv):
+    """Split ``func``'s printed pseudocode into helper functions.
+
+    ``func`` is a ``cfunc_t`` and ``sv`` its pseudocode vector; the edits are
+    made in place.  Returns the number of helpers created.
+    """
+    if func is None or sv is None:
+        return 0
+    try:
+        n = sv.size()
+    except Exception:
+        return 0
+    if n < 16:
+        return 0
+
+    # The printed lines carry colour tags (the \x01..\x02 pairs Hex-Rays keeps
+    # for its syntax colours and address overlays).  Their payload digits and
+    # brackets are not pseudocode: they corrupt every delimiter count the pass
+    # makes, so the whole analysis runs on the plain text.  Each working line
+    # still remembers the index of the printed line it was printed from, and
+    # the write-back below splices that original line's tags around whatever
+    # indentation the pass gave it.  Only text the pass builds itself (a call,
+    # a helper header, a rewritten exit) has no original and is written plain.
+    raw = [sv[i].line for i in range(n)]
+    out = [_Line(ida_lines.tag_remove(r), i) for i, r in enumerate(raw)]
+    plain = "\n".join(out)
+    if "by HexRays-CppFormatter." in plain and "_part" in plain:
+        return 0                              # already split once
+
+    created = 0
+    for _ in range(MAX_SPLITS):
+        live = [x for x in out if x is not None]
+        pre = [x.rstrip() for x in live]
+        res = _split_once(func, live, pre)
+        if res is None:
+            break
+        out = live
+        created += 1
+
+    if created:
+        final = _drop_fallthrough_gotos(
+            [x for x in out if x is not None])
+        sv.resize(len(final))
+        for i, line in enumerate(final):
+            src = getattr(line, "src", None)
+            if src is None:
+                sv[i].line = line
+            else:
+                sv[i].line = _restore_line(raw[src], _indent(line))
+    return created
