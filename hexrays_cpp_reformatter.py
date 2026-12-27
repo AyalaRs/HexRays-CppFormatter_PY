@@ -247,6 +247,28 @@ except ImportError:
     cppfmt_split = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(cppfmt_split)
 
+
+# the clang pass (stub generation and the syntax check) is optional: the
+# plugin still reformats when libclang is not installed, it just cannot
+# verify its output, so an import failure leaves cppfmt_clang as None.
+cppfmt_clang = None
+try:
+    import cppfmt_clang
+except ImportError:
+    try:
+        import importlib.util
+        import os
+
+        _spec = importlib.util.spec_from_file_location(
+            "cppfmt_clang",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "cppfmt_clang.py"),
+        )
+        cppfmt_clang = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(cppfmt_clang)
+    except Exception:
+        cppfmt_clang = None
+
 # --- tuning -----------------------------------------------------------------
 
 #: Use the literal C++ arithmetic for the function-name offset
@@ -440,6 +462,10 @@ def callback(func):
     # DEVIATION 10: cfunc_t::sv is reached via get_pseudocode()
     sv = func.get_pseudocode()
 
+    # keep the text as it was printed, so the clang pass at the exit can
+    # compare the syntax tree before and after the rewrite
+    before_text = _plain_pseudocode(sv)
+
     # --- constructor initializer lists (added pass) ---
     # Runs before the per-call rewriting so the base constructor call is folded
     # into the member initializer list instead of being rewritten into a
@@ -478,6 +504,7 @@ def callback(func):
 
     if not nonvirtual_calls:
         _split_heavy_function(func, sv)
+        _check_emitted_function(func, sv, before_text)
         return 0
 
     # remember where each piece of the call lives in the treeitems vector;
@@ -901,6 +928,7 @@ def callback(func):
             lineidx += 1
 
     _split_heavy_function(func, sv)
+    _check_emitted_function(func, sv, before_text)
     return 0
 
 
@@ -923,6 +951,67 @@ def _split_heavy_function(func, sv):
         )
         return 0
 
+def _check_emitted_function(func, sv, before_text=None):
+    """Check the emitted text with clang, reporting what remains.
+
+    ``sv`` is the printed pseudocode after every reformatting pass.  The lines
+    are stripped of colour tags and handed to :mod:`cppfmt_clang`, which
+    generates the stub declarations the text needs from the type library and
+    then parses the result as one C++ translation unit.  The diagnostics that
+    remain, past the stub preamble, are defects in the emitted code and are
+    echoed to the output window.
+
+    When ``before_text`` is given the two texts are compared as syntax trees
+    as well, so a rewrite that dropped a call or lost a definition is
+    reported even if the result happens to still parse.
+
+    Like the split pass this is advisory: any failure inside the clang
+    bindings is printed and swallowed, because a reformatting run must not
+    depend on the checker being healthy.
+    """
+    if cppfmt_clang is None or sv is None:
+        return
+    try:
+        # colour tags would only confuse the parser, so strip them first
+        text = _plain_pseudocode(sv)
+        errors, preamble, stubs = cppfmt_clang.check_function(text)
+        lines = preamble.split("\n")
+        if errors or stubs:
+            ida_kernwin.msg(
+                "[HexRays-CppFormatter] clang: %d stub%s, %d remaining "
+                "diagnostic%s\n"
+                % (stubs, "" if stubs == 1 else "s", len(errors),
+                   "" if len(errors) == 1 else "s")
+            )
+        for diag in errors[:5]:
+            ida_kernwin.msg(
+                "[HexRays-CppFormatter] clang: line %d: %s\n"
+                % (diag.line - len(lines), diag.spelling)
+            )
+        # the rewrite may not lose a call or a function definition
+        if before_text is not None:
+            lost, gone, new = cppfmt_clang.ast_consistency(before_text, text)
+            if lost or gone:
+                ida_kernwin.msg(
+                    "[HexRays-CppFormatter] clang: rewrite changed the tree: "
+                    "lost calls %s, lost functions %s, added functions %d\n"
+                    % (sorted(lost)[:5], sorted(gone)[:5], len(new))
+                )
+    except Exception as exc:
+        ida_kernwin.msg(
+            "[HexRays-CppFormatter] clang check failed: %r\n" % (exc,)
+        )
+
+
+def _plain_pseudocode(sv):
+    """The pseudocode text with IDA's colour tags removed."""
+    out = []
+    for i in range(sv.size()):
+        try:
+            out.append(ida_lines.tag_remove(sv[i].line))
+        except Exception:
+            out.append(str(sv[i].line))
+    return "\n".join(out)
 
 def _erase_line(sv, index):
     """Remove one line from a ``strvec_t`` (see DEVIATION 5)."""

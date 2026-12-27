@@ -1734,6 +1734,36 @@ _TRIVIAL_RET_RE = re.compile(
     r"^return(?:\s+(?:\d+|0x[0-9A-Fa-f]+|-?\d+|true|false|NULL))?\s*;\s*$")
 
 
+def _helper_proto(helper):
+    """The forward declaration of a helper built by ``_helper_lines``.
+
+    The helper definitions are appended after the host function, so each one
+    needs a prototype the host can see first; otherwise the call site reads as
+    an undeclared identifier to any C++ front end.  The prototype is the
+    helper's own signature line with a semicolon added, which keeps the two in
+    step by construction.
+    """
+    prev = ""
+    for line in helper:
+        code = _code(line)
+        if code == "{":
+            return (prev + ";") if prev else None
+        if code:
+            prev = code
+    return None
+
+
+def _header_first_line(pre, open_idx):
+    """The first line of the prototype block directly above the body brace."""
+    k = open_idx - 1
+    while k > 0:
+        s = pre[k - 1].strip()
+        if not s or s.startswith("//") or s.startswith("#"):
+            break
+        k -= 1
+    return k
+
+
 def _emitted_degenerate(helper):
     """True when ``helper`` holds no work of its own.
 
@@ -1888,6 +1918,14 @@ def _split_once(func, out, pre):
             if name in moved_names:
                 host[line_idx] = None
         host[cand.first:cand.last + 1] = call
+        proto = _helper_proto(helper)
+        if proto:
+            # The helper is appended below the host function, so the host (and
+            # any helper written earlier) would call it before its definition.
+            # A forward declaration at the very top keeps the call site legal
+            # C++ without moving the definition away from the tail.
+            at = _header_first_line(pre, open_idx)
+            host[at:at] = [proto, ""]
         host.extend(helper)
         if not _emitted_balanced([x for x in host if x is not None]):
             continue
