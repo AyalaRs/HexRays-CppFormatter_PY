@@ -110,6 +110,14 @@ _FWD_ONLY = re.compile(r"^(struct|union|enum)\s+(\w+)$")
 _ALIAS = re.compile(r"^typedef\s+(\w+)\s+(\w+);$")
 _TAGDEF = re.compile(r"^(struct|union|enum)\s+(\w+)")
 
+#: Spans that must not be scanned for identifiers or braces: literals and
+#: comments.  Hex-Rays prints both, and a brace or a name inside one is text.
+_SCAN_TOKEN = re.compile(
+    r'"(?:[^"\\\n]|\\.)*"'                # string literal
+    r"|'(?:[^'\\\n]|\\.)*'"                  # character literal
+    r"|//[^\n]*"                              # line comment
+    r"|/\*.*?\*/", re.S)                      # block comment
+
 _BUILTIN = set((
     "void char short int long float double signed unsigned bool wchar_t "
     "__int8 __int16 __int32 __int64 _BYTE _WORD _DWORD _QWORD size_t"
@@ -130,6 +138,13 @@ _MISSING = [
     re.compile(r"^'(\w+)' is not a class, namespace, or enumeration"),
     re.compile(r"^redefinition of '(\w+)'"),
 ]
+
+# An out-of-line member definition the stubbed class does not declare.  It is
+# not part of _MISSING because the stub cannot be built from the name alone:
+# the class needs a member function declaration matching the definition's
+# signature, which is read from the parsed unit.
+_OUT_OF_LINE = re.compile(
+    r"^out-of-line definition of '(\w+)' does not match any declaration in '(\w+)'")
 
 
 def _til_decl(til, name):
@@ -290,11 +305,138 @@ def _as_declaration(text, name):
     return None
 
 
+
+_QUALIFIED_DEF = re.compile(
+    r"^[^\n{}();=,]*\b(?P<owner>\w+)\s*::\s*(?P<name>\w+)\s*\(", re.M)
+
+
+def _paren_end(text, i):
+    """Index of the ``)`` closing the ``(`` at ``i``, or -1."""
+    depth = 0
+    while i < len(text):
+        c = text[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _mask_literals(text):
+    """The same text with literals and comments blanked to spaces."""
+    def blank(m):
+        return re.sub(r"[^\n]", " ", m.group(0))
+    return _SCAN_TOKEN.sub(blank, text)
+
+
+def _rename_code_ident(text, old, new):
+    """Rename the identifier ``old`` to ``new``, skipping literals/comments."""
+    out = []
+    pos = 0
+    rx = re.compile(r"\b%s\b" % old)
+    for m in _SCAN_TOKEN.finditer(text):
+        out.append(rx.sub(new, text[pos:m.start()]))
+        out.append(m.group(0))
+        pos = m.end()
+    out.append(rx.sub(new, text[pos:]))
+    return "".join(out)
+
+
+def _brace_end(text, k):
+    """Index just past the brace matching the ``{`` at ``k``, or -1."""
+    mask = _mask_literals(text)
+    depth = 0
+    i = k
+    while i < len(mask):
+        c = mask[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _legalize_this_param(text):
+    """Give the printed object pointer of a member definition a legal name.
+
+    Hex-Rays prints a member function's object pointer as an explicit first
+    parameter named ``this``, which C++ reserves, so clang rejects the
+    parameter name.  Inside that definition a bare ``this`` names the same
+    parameter, so the parameter list and the body occurrences have to be
+    renamed together: renaming only the parameter would leave the body bound
+    to the implicit object pointer, which is an rvalue of a different type
+    from the parameter, so every read, address-taken and assignment through
+    it would be reported against the wrong object.  Only an out-of-line
+    definition whose closing parenthesis is followed by the body's opening
+    brace is rewritten, so a qualified call that happens to start a line is
+    never taken for a definition.
+    """
+    out = text
+    pos = 0
+    while True:
+        m = _QUALIFIED_DEF.search(out, pos)
+        if not m:
+            return out
+        i = m.end() - 1                       # the opening parenthesis
+        j = _paren_end(out, i)
+        if j < 0:
+            return out
+        bm = re.match(r"\s*(?:const\s*)?\{", out[j + 1:])
+        if not bm:
+            pos = j + 1
+            continue
+        params = out[i + 1:j]
+        if not re.search(r"\bthis\b", params):
+            pos = j + 1
+            continue
+        fresh = "this_"
+        while re.search(r"\b%s\b" % fresh, out):
+            fresh += "_"
+        grave = j + bm.end()                  # index of the opening brace
+        end = _brace_end(out, grave)
+        if end < 0:
+            end = len(out)
+        head = (out[:i + 1] + re.sub(r"\bthis\b", fresh, params)
+                + out[j:grave])
+        body = _rename_code_ident(out[grave:end], "this", fresh)
+        out = head + body + out[end:]
+        pos = len(head) + len(body)
+
+
+def _method_decl(tu, owner, name):
+    """A type-only member declaration for ``owner::name``, or None.
+
+    libclang keeps an out-of-line definition as a ``CXX_METHOD`` cursor whose
+    type is the signature with the parameter names already stripped, which is
+    exactly what a declaration matching that definition needs.
+    """
+    try:
+        for cur in tu.cursor.get_children():
+            if cur.spelling != name or not cur.is_definition():
+                continue
+            if cur.kind.name != "CXX_METHOD":
+                continue
+            par = cur.semantic_parent
+            if par is None or par.spelling != owner:
+                continue
+            args = ", ".join(a.type.spelling for a in cur.get_arguments())
+            return "%s %s(%s);" % (cur.result_type.spelling, name, args)
+    except Exception:
+        return None
+    return None
+
 class StubBuilder(object):
     def __init__(self):
         self.til = ida_typeinf.get_idati()
         self.decls = {}
         self.members = {}
+        self.funcmembers = {}
 
     # -- what to emit for a name ------------------------------------------
     def _symbol_decl(self, name):
@@ -399,6 +541,28 @@ class StubBuilder(object):
         lst.append(member)
         return True
 
+
+    def add_funcmember(self, owner, member, decl):
+        """Declare ``member`` as a member function of ``owner``.
+
+        An out-of-line definition that spells the object pointer as an
+        explicit parameter only matches a member declaration listing the same
+        parameter types, so the declaration comes from the definition's own
+        signature with the parameter names left out.
+        """
+        if not decl:
+            return False
+        if owner not in self.decls:
+            self.add_type(owner)
+        d = self.decls.get(owner)
+        if not d or "{" not in d:
+            return False
+        dct = self.funcmembers.setdefault(owner, {})
+        if dct.get(member) == decl:
+            return False
+        dct[member] = decl
+        return True
+
     # -- emission ---------------------------------------------------------
     def preamble(self):
         emitted = set()
@@ -413,14 +577,20 @@ class StubBuilder(object):
                 i = d.index("{")
                 d = d[:i + 1] + " ".join(
                     "static __stub_val %s;" % m for m in ms) + d[i + 1:]
+            fs = self.funcmembers.get(name)
+            if fs and "{" in d:
+                i = d.index("{")
+                d = d[:i + 1] + " ".join(
+                    fs[k] for k in sorted(fs)) + d[i + 1:]
             return d
 
         def emit(n, stack):
             if n in emitted or n not in self.decls or n in stack:
                 return
             stack.add(n)
-            hard = value_deps(self.decls[n], n, self.decls)
-            soft = [dep for dep in IDENT.findall(self.decls[n])
+            text = body_of(n)
+            hard = value_deps(text, n, self.decls)
+            soft = [dep for dep in IDENT.findall(text)
                     if dep != n and dep in self.decls and dep not in hard]
             # A by-value dependency must be complete first; a pointer or
             # parameter dependency only needs its forward declaration, so it
@@ -498,15 +668,23 @@ class StubBuilder(object):
         remaining diagnostics are real defects in the function text rather
         than anything a further stub could resolve.
         """
+        body = _legalize_this_param(body)
         rounds = []
         for _rnd in range(max_rounds):
             src = self.preamble() + "\n" + body
-            before = dict(self.decls)
+            before = (dict(self.decls),
+                      dict((k, list(v)) for k, v in self.members.items()),
+                      dict((k, dict(v)) for k, v in self.funcmembers.items()))
             tu = index.parse("t.cpp", args=args,
                              unsaved_files=[("t.cpp", src)])
             diags = list(tu.diagnostics)
             for d in diags:
                 msg = d.spelling
+                m = _OUT_OF_LINE.match(msg)
+                if m:
+                    decl = _method_decl(tu, m.group(2), m.group(1))
+                    self.add_funcmember(m.group(2), m.group(1), decl)
+                    continue
                 m = None
                 for rx in _MISSING:
                     m = rx.match(msg)
@@ -537,7 +715,10 @@ class StubBuilder(object):
             # count real changes only: a stub that changes nothing would
             # otherwise keep the loop spinning until the round limit.
             added = sum(1 for k, v in self.decls.items()
-                        if before.get(k) != v)
+                        if before[0].get(k) != v)
+            for store, snap in ((self.members, before[1]),
+                                (self.funcmembers, before[2])):
+                added += sum(1 for k, v in store.items() if snap.get(k) != v)
             rounds.append((len(diags), added))
             if added == 0:
                 break
@@ -646,6 +827,12 @@ def check_function(text, max_rounds=40):
     needed, and the number of stub declarations.  ``errors`` is empty when
     libclang is unavailable, so callers can tell that case apart by testing
     the preamble as well.
+
+    ``stubs`` counts the top-level stub declarations, one per name clang
+    reported unknown.  A member spliced into an already-stubbed struct body
+    (its data members and any member function declaration added for an
+    out-of-line definition) belongs to that struct's declaration, so it is
+    not counted separately.
     """
     ci = _cindex()
     if ci is None:
