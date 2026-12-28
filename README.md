@@ -34,7 +34,16 @@ Restored so far:
 * constructor initializer lists - `CMsoControl::CMsoControl(this, a2)` printed as
 the first statement of a constructor becomes `: CMsoControl(a2)`;
 * constructor / destructor calls rewritten to standard C++ (`this->CMsoControl(a2)`);
-* `new` expressions - the `operator new` / `if (v == nullptr) goto` / ctor call
+* constructor / destructor calls rewritten to standard C++ (`this->CMsoControl(a2)`);
+* constructor / destructor *headers* normalised - a constructor printed as
+  `CMsoToolbarSet *__thiscall CMsoToolbarSet::CMsoToolbarSet(CMsoToolbarSet *this, ...)`
+  becomes `__thiscall CMsoToolbarSet::CMsoToolbarSet(...)`: the return type and
+  the implicit `this` parameter are dropped, and a `return this;` tail becomes
+  `return;`.  A destructor printed as `void __thiscall CMsoToolbar::~CMsoToolbar(CMsoToolbar *this)`
+  becomes `__thiscall CMsoToolbar::~CMsoToolbar()`.  A constructor is recognised
+  from the qualified name (its last two `::` components are equal) or from the
+  MSVC mangling `??0<Class>@@...` when the printed header carries no
+  qualification; a destructor from `??1...` or from a `~`-prefixed name.
 expansion is collapsed to `v = new T(args);`, and the dead label plus the
 temporary's declaration are removed;
 * factory-function call arguments (per-call argument rewriting);
@@ -70,6 +79,13 @@ helper.  A member function is split the same way: its class cannot be left as a
 `::` qualification on the free helper, so it is folded into the helper name
 (`CFoo_Bar_partN`), and the object pointer Hex-Rays prints as `this` is renamed
 inside the helper (`this_`, or `this__` when the run already uses `this_`).
+A constructor is split under a stricter rule.  Its body is largely
+straight-line field initialisation, which is exactly the run the pass would
+otherwise cut out first, so nothing is extracted from a constructor unless the
+region moved holds judgement or loop logic: a constructor whose body holds no
+conditional and no loop is left whole, and a candidate run inside a constructor
+that has logic elsewhere is only extracted when that run itself holds a `if`,
+`else`, `switch`, `while`, `for` or `do`.
 See `cppfmt_split.py` for the splitter; it is a sibling helper module of the
 Python port (function splitting), loaded the same way as `cppfmt_calls.py` and
 holding no entry point of its own.

@@ -90,6 +90,13 @@ so cannot name a parameter of the helper: inside the helper it is renamed
 (``this_``, or ``this__`` when the run already uses ``this_``), while the call
 site keeps passing the caller's own name.
 
+A constructor (``CFoo *__thiscall CFoo::CFoo(...)``, or the MSVC mangling
+``??0<Class>@@...`` when the header is unqualified) is split by a stricter
+rule: its body is mostly straight-line field initialisation and argument
+copying, which is not what makes a function hard to read, so only a run that
+holds a conditional or a loop is ever extracted.  A constructor that holds
+neither is left whole.
+
 Selection
 ---------
 
@@ -909,6 +916,52 @@ def _hot_reasons(pre, first, last, step, n_locals):
     if n_ret >= HOT_RETURNS:
         reasons.append("%d returns" % n_ret)
     return reasons
+
+
+# --- constructors -------------------------------------------------------------
+
+_CTOR_MSVC_PREFIX = "??0"
+
+
+def _is_constructor(origin, func=None):
+    """True when ``origin`` (``Class::Member``) names a constructor.
+
+    Hex-Rays prints the class twice for a constructor
+    (``CFoo *__thiscall CFoo::CFoo(...)``) and a destructor as ``CFoo::~CFoo``,
+    so a constructor is recognised by the last two qualified components being
+    equal.  When the header carries no qualification, the MSVC mangling of a
+    constructor (``??0<Class>@@...``) answers the same question.
+    """
+    parts = [p for p in (origin or "").split("::") if p]
+    if len(parts) >= 2 and parts[-1] == parts[-2] and \
+            not parts[-1].startswith("~"):
+        return True
+    ea = int(getattr(func, "entry_ea", 0) or 0) if func is not None else 0
+    if not ea:
+        return False
+    try:
+        import ida_name
+        mangled = ida_name.get_name(ea) or ""
+    except Exception:
+        return False
+    return mangled.startswith(_CTOR_MSVC_PREFIX)
+
+
+def _logic_units(blocks):
+    """True when any parsed unit is a conditional or a loop."""
+    for units, _ind in blocks:
+        for u in units:
+            if u.kind in ("if", "else", "loop", "switch", "do"):
+                return True
+    return False
+
+
+def _run_has_logic(pre, first, last):
+    """True when the run ``[first, last]`` holds a conditional or a loop."""
+    for k in range(first, last + 1):
+        if _keyword(_code(pre[k])) is not None:
+            return True
+    return False
 
 
 # --- candidates --------------------------------------------------------------
@@ -1852,6 +1905,14 @@ def _split_once(func, out, pre):
         return None
     top_units = blocks[0][0]
 
+    # A constructor's body is largely straight-line field initialisation, which
+    # is exactly the run the pass would otherwise cut out first.  There, only a
+    # run holding a conditional or a loop is worth a helper: a constructor with
+    # neither judgement nor loop logic is left whole.
+    ctor = _is_constructor(origin, func)
+    if ctor and not _logic_units(blocks):
+        return None
+
     reasons = _hot_reasons(pre, body_first, body_last - 1, step,
                            len(decl_items))
     if not reasons:
@@ -1887,6 +1948,8 @@ def _split_once(func, out, pre):
     # check below still decides the rest.
     for cand in cands:
         if cand.stmts + len(cand.moved) >= HOT_LINES:
+            continue
+        if ctor and not _run_has_logic(pre, cand.first, cand.last):
             continue
         if _HELPER_CALL_RE.search("\n".join(pre[cand.first:cand.last + 1])):
             continue

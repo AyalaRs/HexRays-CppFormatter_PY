@@ -504,6 +504,7 @@ def callback(func):
 
     if not nonvirtual_calls:
         _split_heavy_function(func, sv)
+        _normalize_member_header_pass(func, sv)
         _check_emitted_function(func, sv, before_text)
         return 0
 
@@ -928,9 +929,9 @@ def callback(func):
             lineidx += 1
 
     _split_heavy_function(func, sv)
+    _normalize_member_header_pass(func, sv)
     _check_emitted_function(func, sv, before_text)
     return 0
-
 
 def _split_heavy_function(func, sv):
     """Run the heavy-function splitter, guarding the plugin against failure.
@@ -950,6 +951,24 @@ def _split_heavy_function(func, sv):
             "[HexRays-CppFormatter] split pass failed: %r\n" % (exc,)
         )
         return 0
+
+
+def _normalize_member_header_pass(func, sv):
+    """Run the constructor/destructor header pass, guarding against failure.
+
+    Same contract as :func:`_split_heavy_function`: the pass rewrites printed
+    lines in place, so anything unexpected about the pseudocode shape is
+    reported and swallowed rather than taking the reformatting down.
+    """
+    if func is None or sv is None:
+        return False
+    try:
+        return _normalize_member_header(func, sv)
+    except Exception as exc:
+        ida_kernwin.msg(
+            "[HexRays-CppFormatter] header pass failed: %r\n" % (exc,)
+        )
+        return False
 
 def _check_emitted_function(func, sv, before_text=None):
     """Check the emitted text with clang, reporting what remains.
@@ -1056,6 +1075,140 @@ def _demangled_qualified_name(ea):
     if mangled.startswith("??0") and at > 3:
         return mangled[3:at]
     return ""
+# --- constructor / destructor headers (added pass) ---------------------------
+
+#: MSVC mangling prefixes that mark a member as a constructor or a destructor.
+#: The constructor prefix also lets the class be read straight from the mangled
+#: name, which is what identifies a constructor when the printed header carries
+#: no qualification at all.
+_CTOR_PREFIX = "??0"
+_DTOR_PREFIX = "??1"
+
+#: A constructor or destructor header as Hex-Rays prints it: a return type, a
+#: calling convention and the qualified name.  A constructor prints the class
+#: twice (``CFoo *__thiscall CFoo::CFoo(``), a destructor once with a tilde.
+_CTOR_HEAD_RE = re.compile(
+    r"^(?P<pre>.*?\b(?P<cc>__\w+)\s+)"
+    r"(?P<qual>[A-Za-z_~]\w*(?:::[A-Za-z_~]\w*)*)\s*\("
+)
+
+
+def _class_from_mangled(ea):
+    """The class a mangled constructor/destructor name belongs to, or ``""``."""
+    try:
+        mangled = ida_name.get_name(ea) or ""
+    except Exception:
+        return ""
+    if not mangled.startswith((_CTOR_PREFIX, _DTOR_PREFIX)):
+        return ""
+    at = mangled.find("@@")
+    if at <= 3:
+        return ""
+    return mangled[3:at]
+
+
+def _is_ctor_or_dtor(func):
+    """True when ``func`` is a constructor or a destructor."""
+    ea = int(getattr(func, "entry_ea", 0) or 0)
+    if ea and _class_from_mangled(ea):
+        return True
+    qual = _demangled_qualified_name(ea) if ea else ""
+    parts = [p for p in qual.split("::") if p]
+    if len(parts) >= 2 and parts[-1].startswith("~"):
+        return True
+    return bool(len(parts) >= 2 and parts[-1] == parts[-2])
+
+
+def _drop_param(text, name):
+    """``text`` (a parameter list's contents) without the parameter `name`."""
+    parts = [p.strip() for p in cppfmt_split._split_top_level(text)]
+    kept = [p for p in parts if p and not re.search(r"\b%s$" % re.escape(name), p)]
+    if len(kept) == len(parts):
+        return None
+    return ", ".join(kept)
+
+
+def _normalize_member_header(func, sv):
+    """Rewrite a constructor or destructor header into standard C++ spelling.
+
+    Hex-Rays prints a member function in C-with-dots style, which for a
+    constructor or a destructor is not legal C++ at all::
+
+        CMsoToolbarSet *__thiscall CMsoToolbarSet::CMsoToolbarSet(
+                CMsoToolbarSet *this,
+                tagMSOINST *a1,
+                HWND a4)
+        void __thiscall CMsoToolbar::~CMsoToolbar(CMsoToolbar *this)
+
+    Neither may have a return type, and neither takes an object pointer as a
+    parameter, so the pass drops both and leaves the calling convention and the
+    qualified name, which are what a definition actually consists of.  A
+    constructor that ends in ``return this;`` is rewritten to ``return;`` for
+    the same reason: a constructor returns nothing.
+
+    Every rewritten line is written plain (no colour tags).  The pass runs
+    after the splitter, which needs the original spelling to parse the header,
+    and before the clang check, which wants the standard one.
+    """
+    if func is None or sv is None or not _is_ctor_or_dtor(func):
+        return False
+    ea = int(getattr(func, "entry_ea", 0) or 0)
+    mangled = ida_name.get_name(ea) or "" if ea else ""
+    is_dtor = mangled.startswith(_DTOR_PREFIX)
+    if not is_dtor:
+        qual = _demangled_qualified_name(ea) if ea else ""
+        parts = [p for p in qual.split("::") if p]
+        is_dtor = bool(parts and parts[-1].startswith("~"))
+
+    n = sv.size()
+    # the opening brace of the body
+    open_idx = -1
+    for i in range(n):
+        if ida_lines.tag_remove(sv[i].line).strip() == "{":
+            open_idx = i
+            break
+    if open_idx <= 0:
+        return False
+
+    # the prototype block: the contiguous non-blank lines above the brace
+    first = open_idx
+    while first > 0:
+        txt = ida_lines.tag_remove(sv[first - 1].line)
+        if not txt.strip() or txt.lstrip().startswith(("//", "#")):
+            break
+        first -= 1
+    proto = [ida_lines.tag_remove(sv[k].line) for k in range(first, open_idx)]
+    joined = " ".join(t.strip() for t in proto)
+    m = _CTOR_HEAD_RE.match(joined)
+    if not m:
+        return False
+    qual = m.group("qual")
+    cc = m.group("cc")
+    tail = joined[m.end():]
+    close = tail.rfind(")")
+    if close == -1:
+        return False
+    params = tail[:close]
+    if is_dtor:
+        # a destructor takes no parameters at all
+        new_head = "%s %s()" % (cc, qual)
+    else:
+        rest = _drop_param(params, "this")
+        if rest is None:
+            rest = params.strip()
+        new_head = "%s %s(%s)" % (cc, qual, rest)
+
+    sv[first].line = cppfmt_split._tag_line(new_head)
+    for i in sorted(range(first + 1, open_idx), reverse=True):
+        _erase_line(sv, i)
+    if not is_dtor:
+        for i in range(open_idx + 1, sv.size()):
+            txt = ida_lines.tag_remove(sv[i].line)
+            if txt.strip() == "return this;":
+                pad = txt[:len(txt) - len(txt.lstrip())]
+                sv[i].line = cppfmt_split._tag_line(pad + "return;")
+    return True
+
 
 
 def _restore_ctor_initializers(func, sv):
@@ -1360,6 +1513,131 @@ def _match_new_expansion(block, labels):
     return found
 
 
+def _single_statement(arm):
+    """The single statement inside an ``if`` arm, unwrapping a block.
+
+    Only a one-statement block is unwrapped; anything longer is not a
+    straight-line arm and is reported as ``None`` so callers refuse to fold.
+    """
+    if arm is None:
+        return None
+    if arm.op == ida_hexrays.cit_block:
+        if arm.cblock.size() != 1:
+            return None
+        return arm.cblock[0]
+    return arm
+
+
+def _ctor_assignment(stmt, temp):
+    """Match ``res = (R *)T::T(temp, args...)``; return (result_idx, call)."""
+    var = ida_hexrays
+    if stmt is None or stmt.op != var.cit_expr:
+        return None
+    c = stmt.cexpr
+    if c.op != var.cot_asg or c.x.op != var.cot_var:
+        return None
+    call = _unwrap(c.y)
+    if call is None or call.op != var.cot_call:
+        return None
+    if call.x.op != var.cot_obj:
+        return None
+    ctor = ida_name.get_name(call.x.obj_ea) or ""
+    if not ctor.startswith("??0"):
+        return None
+    if call.a.size() < 1 or call.a[0].op != var.cot_var:
+        return None
+    if call.a[0].v.idx != temp:
+        return None
+    return c.x.v.idx, call
+
+
+def _null_assignment(stmt, result_idx):
+    """Is ``stmt`` the null fallback ``res = nullptr;`` of ``result_idx``?"""
+    var = ida_hexrays
+    if stmt is None or stmt.op != var.cit_expr:
+        return False
+    c = stmt.cexpr
+    if c.op != var.cot_asg or c.x.op != var.cot_var:
+        return False
+    if c.x.v.idx != result_idx:
+        return False
+    return c.y.op == var.cot_num and c.y.is_zero_const()
+
+
+def _match_new_if_else(block):
+    """Collect every goto-less ``new`` expansion in ``block``.
+
+    Hex-Rays lowers ``res = new T(args);`` a second way when the null
+    fallback stays inside an ``else`` arm instead of jumping to a label::
+
+        p = (T *)operator new(size, ...);       # a
+        if ( p != nullptr )                     # b
+          res = (R *)T::T(p, args...);          # c
+        else
+          res = nullptr;
+
+    The arms may be bare statements or one-statement blocks, and the mirrored
+    spelling (``if ( p == nullptr )`` with the null assignment on the then
+    side) is accepted too.  The non-null arm must be exactly the constructor
+    assignment: a block that does more than construct there -- the usual
+    ``new`` followed by an initialisation helper -- is left untouched.
+
+    Returns a list of ``(first, second, ctor_stmt, null_stmt, result_var_idx,
+    temporary_idx, constructor_call)`` tuples; empty when nothing matches.
+    """
+    var = ida_hexrays
+    cb = block.cblock
+    n = cb.size()
+    found = []
+    for k in range(max(0, n - 1)):
+        first, second = cb[k], cb[k + 1]
+        if first.op != var.cit_expr or second.op != var.cit_if:
+            continue
+
+        # a: p = (T *)operator new(size, ...)
+        a = first.cexpr
+        if a.op != var.cot_asg or a.x.op != var.cot_var:
+            continue
+        temp = a.x.v.idx
+        if not _is_operator_new(_unwrap(a.y)):
+            continue
+
+        # b: if ( p != nullptr ) ... else ...
+        bif = second.cif
+        if bif.ielse is None:
+            continue
+        cond = bif.expr
+        if cond.op not in (var.cot_eq, var.cot_ne):
+            continue
+        lhs, rhs = cond.x, cond.y
+        if rhs.op == var.cot_var:
+            lhs, rhs = rhs, lhs
+        if lhs.op != var.cot_var or lhs.v.idx != temp:
+            continue
+        if rhs.op != var.cot_num or not rhs.is_zero_const():
+            continue
+
+        then_stmt = _single_statement(bif.ithen)
+        else_stmt = _single_statement(bif.ielse)
+        if then_stmt is None or else_stmt is None:
+            continue
+        if cond.op == var.cot_ne:
+            ctor_stmt, null_stmt = then_stmt, else_stmt
+        else:
+            ctor_stmt, null_stmt = else_stmt, then_stmt
+
+        # c: res = (R *)T::T(p, args...)
+        ctor = _ctor_assignment(ctor_stmt, temp)
+        if ctor is None:
+            continue
+        result_idx, call = ctor
+        if not _null_assignment(null_stmt, result_idx):
+            continue
+
+        found.append((first, second, ctor_stmt, null_stmt, result_idx, temp,
+                      call))
+    return found
+
 def _new_arguments(call):
     """Render the constructor arguments after the object pointer.
 
@@ -1423,29 +1701,38 @@ def _restore_new_expressions(func, sv):
     labels.apply_to(func.body, None)
 
     amap = _address_tag_map(sv)
-
     plan = []
     consumed = {}
     for block in blocks.blocks:
+        matches = []
         for match in _match_new_expansion(block, labels.labels):
             (first, second, third, result_idx, temp_idx, label,
              call) = match
+            matches.append(((first, second, third), result_idx, temp_idx,
+                            label, call))
+        for match in _match_new_if_else(block):
+            (first, second, ctor_stmt, null_stmt, result_idx, temp_idx,
+             call) = match
+            matches.append(((first, second, ctor_stmt, null_stmt),
+                            result_idx, temp_idx, None, call))
+        for stmts, result_idx, temp_idx, label, call in matches:
             lines = set()
-            for stmt in (first, second, third):
+            for stmt in stmts:
                 lines |= _statement_lines(sv, amap, stmt)
             if not lines:
                 continue
             lo, hi = min(lines), max(lines)
-            # DEVIATION 13: the three statements must print as one
+            # DEVIATION 13: the matched statements must print as one
             # contiguous run of lines that starts on the first statement's
             # own address tag, and the replacement covers all of them, so a
             # multi-line expansion is collapsed as a unit.
             if len(lines) != hi - lo + 1:
                 continue
-            if make_addr(first.index) not in sv[lo].line:
+            if make_addr(stmts[0].index) not in sv[lo].line:
                 continue
             plan.append((lo, hi, lines, result_idx, temp_idx, label, call))
-            consumed[label] = consumed.get(label, 0) + 1
+            if label is not None:
+                consumed[label] = consumed.get(label, 0) + 1
 
     if not plan:
         return False

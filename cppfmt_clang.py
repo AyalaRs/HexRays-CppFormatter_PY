@@ -137,7 +137,23 @@ _MISSING = [
     re.compile(r"^call to function '(\w+)' that is neither"),
     re.compile(r"^'(\w+)' is not a class, namespace, or enumeration"),
     re.compile(r"^redefinition of '(\w+)'"),
+    re.compile(r"^redefinition of '(\w+)'"),
 ]
+
+# A ``new T(...)``, or a by-value ``T``, whose stubbed class declares no
+# constructor: the class needs one that accepts any argument list, so the
+# declaration added is a variadic template constructor.  The diagnostic names
+# the class, so it can be satisfied from the message alone.
+_MISSING_CTOR = re.compile(
+    r"^no matching constructor for initialization of '(?:class |struct )?(\w+)'")
+
+# An out-of-line ctor/dtor definition whose class declares none: clang
+# synthesised one implicitly and defining it again is the error, so the class
+# needs an explicit declaration of the shape the definition has.  The message
+# carries no class name, so the definition itself is read from the parsed unit.
+_IMPLICIT_DTOR = re.compile(r"^definition of implicitly declared destructor$")
+_IMPLICIT_CTOR = re.compile(
+    r"^definition of implicitly declared default constructor$")
 
 # An out-of-line member definition the stubbed class does not declare.  It is
 # not part of _MISSING because the stub cannot be built from the name alone:
@@ -409,24 +425,70 @@ def _legalize_this_param(text):
         pos = len(head) + len(body)
 
 
+def _decl_text(cur, name):
+    """The in-class declaration matching the out-of-line definition `cur`.
+
+    A constructor has no return type in C++ and a destructor has neither a
+    return type nor parameters, so neither can be spelled from
+    ``result_type``: clang reports ``void`` for a constructor and rejects any
+    return type on either.  The name is the one the definition spells, which
+    for a destructor already carries its ``~``.
+    """
+    kind = cur.kind.name
+    if kind == "DESTRUCTOR":
+        return "%s();" % name
+    args = ", ".join(a.type.spelling for a in cur.get_arguments())
+    if kind == "CONSTRUCTOR":
+        return "%s(%s);" % (name, args)
+    return "%s %s(%s);" % (cur.result_type.spelling, name, args)
+
+
 def _method_decl(tu, owner, name):
     """A type-only member declaration for ``owner::name``, or None.
 
-    libclang keeps an out-of-line definition as a ``CXX_METHOD`` cursor whose
-    type is the signature with the parameter names already stripped, which is
-    exactly what a declaration matching that definition needs.
+    libclang keeps an out-of-line definition as a cursor whose type is the
+    signature with the parameter names already stripped, which is exactly
+    what a declaration matching that definition needs.  A plain method is a
+    ``CXX_METHOD``; a constructor is a ``CONSTRUCTOR`` and a destructor a
+    ``DESTRUCTOR``, and both need a different spelling (see `_decl_text`).
     """
     try:
         for cur in tu.cursor.get_children():
             if cur.spelling != name or not cur.is_definition():
                 continue
-            if cur.kind.name != "CXX_METHOD":
+            if cur.kind.name not in ("CXX_METHOD", "CONSTRUCTOR",
+                                     "DESTRUCTOR"):
                 continue
             par = cur.semantic_parent
             if par is None or par.spelling != owner:
                 continue
-            args = ", ".join(a.type.spelling for a in cur.get_arguments())
-            return "%s %s(%s);" % (cur.result_type.spelling, name, args)
+            return _decl_text(cur, name)
+    except Exception:
+        return None
+    return None
+
+
+def _implicit_decl(tu, kind):
+    """``(owner, member, declaration)`` for the first out-of-line `kind`.
+
+    "Definition of implicitly declared destructor" names neither the class nor
+    the member: clang reports it against a definition whose class declared
+    nothing of that name.  The definition is still in the tree, so the owner
+    and the spelling are read from its cursor.  Only a definition whose
+    semantic parent is a class is usable, since only a class can declare the
+    member.
+    """
+    try:
+        for cur in tu.cursor.get_children():
+            if cur.kind.name != kind or not cur.is_definition():
+                continue
+            par = cur.semantic_parent
+            if par is None or not par.spelling:
+                continue
+            name = cur.spelling
+            if not name:
+                continue
+            return par.spelling, name, _decl_text(cur, name)
     except Exception:
         return None
     return None
@@ -684,6 +746,27 @@ class StubBuilder(object):
                 if m:
                     decl = _method_decl(tu, m.group(2), m.group(1))
                     self.add_funcmember(m.group(2), m.group(1), decl)
+                    continue
+                m = _MISSING_CTOR.match(msg)
+                if m:
+                    # the stub class declares no constructor at all, so any
+                    # argument list is rejected: a variadic template
+                    # constructor accepts every shape the call site can have
+                    owner = m.group(1)
+                    if IDENT.fullmatch(owner):
+                        self.add_funcmember(
+                            owner, "__ctor",
+                            "template <class... A> %s(A ...);" % owner)
+                    continue
+                m = _IMPLICIT_DTOR.match(msg) or _IMPLICIT_CTOR.match(msg)
+                if m:
+                    # the out-of-line definition is the only place the class
+                    # and the signature are named
+                    kind = ("DESTRUCTOR" if _IMPLICIT_DTOR.match(msg)
+                            else "CONSTRUCTOR")
+                    found = _implicit_decl(tu, kind)
+                    if found:
+                        self.add_funcmember(found[0], found[1], found[2])
                     continue
                 m = None
                 for rx in _MISSING:
