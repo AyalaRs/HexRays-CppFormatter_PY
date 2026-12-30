@@ -493,6 +493,13 @@ def callback(func):
     # Runs last, so casts inside text the passes above produced are included.
     cppfmt_calls.normalize_casts(func, sv)
 
+    # --- argument name annotations (added pass) ---
+    # Hex-Rays prefixes an argument it cannot print as a plain value with its
+    # name and a colon, carried by pseudo address tags.  The text can never
+    # compile, and the per-call rewriting below rebuilds lines from address tag
+    # arithmetic, so the annotations are dropped here, before it runs.
+    cppfmt_calls.normalize_named_args(func, sv)
+
     # --- heavy-function splitting (added pass) ---
     # Runs last, because it rewrites the printed text: the address tags the
     # per-call rewriting below relies on must already have been consumed.
@@ -863,7 +870,29 @@ def callback(func):
                         # if we treat it as not a pointer, we need to remove the
                         # & part of &expr so that we use expr.Function(...)
                         # instead of &expr.Function()
-                        farg = farg[len(farg_removable_part):]
+                        #
+                        # The text to drop is the argument's own address tag
+                        # followed by the "&" the reference printed.  The
+                        # reference normally opens the argument, so an anchored
+                        # match is taken first; only a later occurrence is
+                        # searched for.  When the operand's address tag is also
+                        # known it is required as well, so that a bare
+                        # tag+ampersand repeated earlier in the text cannot be
+                        # cut instead; the bare sequence stays as a fallback.
+                        if farg.startswith(farg_removable_part):
+                            cut = 0
+                        else:
+                            cut = -1
+                            if referenced_cart_ctindex != -1:
+                                cut = farg.find(
+                                    farg_removable_part
+                                    + make_addr(referenced_cart_ctindex)
+                                )
+                            if cut == -1:
+                                cut = farg.find(farg_removable_part)
+                        if cut != -1:
+                            farg = (farg[:cut]
+                                    + farg[cut + len(farg_removable_part):])
 
             # determine which call operator to use depending on what the call item is
             if (not lc.first_arg.type.is_ptr()) or force_obj:
@@ -995,14 +1024,22 @@ def _check_emitted_function(func, sv, before_text=None):
         text = _plain_pseudocode(sv)
         errors, preamble, stubs = cppfmt_clang.check_function(text)
         lines = preamble.split("\n")
+        # ``check_function`` returns every diagnostic past the stub preamble.
+        # Severity 3 and up are real errors: the emitted text would not
+        # compile.  Lower severities are warnings from the generated stubs
+        # (pointer-to-int casts, string literal binding) and are only
+        # counted, because printing them would bury the errors.
+        hard = [d for d in errors if d.severity >= 3]
+        soft = [d for d in errors if d.severity < 3]
         if errors or stubs:
             ida_kernwin.msg(
-                "[HexRays-CppFormatter] clang: %d stub%s, %d remaining "
-                "diagnostic%s\n"
-                % (stubs, "" if stubs == 1 else "s", len(errors),
-                   "" if len(errors) == 1 else "s")
+                "[HexRays-CppFormatter] clang: %d stub%s, %d error%s, "
+                "%d warning%s\n"
+                % (stubs, "" if stubs == 1 else "s",
+                   len(hard), "" if len(hard) == 1 else "s",
+                   len(soft), "" if len(soft) == 1 else "s")
             )
-        for diag in errors[:5]:
+        for diag in hard[:5]:
             ida_kernwin.msg(
                 "[HexRays-CppFormatter] clang: line %d: %s\n"
                 % (diag.line - len(lines), diag.spelling)
@@ -1016,6 +1053,10 @@ def _check_emitted_function(func, sv, before_text=None):
                     "lost calls %s, lost functions %s, added functions %d\n"
                     % (sorted(lost)[:5], sorted(gone)[:5], len(new))
                 )
+    except cppfmt_clang.ClangCheckIncomplete as exc:
+        ida_kernwin.msg(
+            "[HexRays-CppFormatter] clang check incomplete: %s\n" % (exc,)
+        )
     except Exception as exc:
         ida_kernwin.msg(
             "[HexRays-CppFormatter] clang check failed: %r\n" % (exc,)

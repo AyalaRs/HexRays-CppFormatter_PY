@@ -1,5 +1,5 @@
 """C++ spelling restoration passes for ``hexrays_cpp_reformatter.py``.
-
+Three passes live here, all operating on the already-printed pseudocode text
 Two passes live here, both operating on the already-printed pseudocode text
 only (``cfunc_t.get_pseudocode()`` / ``sv[i].line``); no ctree node is
 mutated and nothing is re-printed by Hex-Rays:
@@ -23,14 +23,25 @@ mutated and nothing is re-printed by Hex-Rays:
     (inheritance), ``reinterpret_cast<>`` for an unrelated pointer or a
     pointer built from an integer.  A cast to a non-pointer type (e.g. the
     ``(char)v9`` narrowing) is left alone.
+``normalize_named_args``
+    Hex-Rays writes an argument name and a colon in front of an argument it
+    cannot print as a plain value: the implicit ``this`` of a member call, or
+    a parameter the decompiler keeps for readability.  The annotation is carried
+    by pseudo address tags and is not valid C++, so the pass drops it and leaves
+    the plain argument list::
+
+        Project::GetProjKeyValue(this: Proj::lppActiveProj, a2: 42);
+        Project::GetProjKeyValue(Proj::lppActiveProj, 42);
 
 The module owns its own copies of the three tag helpers it needs so that it
 can be imported by the plugin module without a circular import; they mirror
 ``make_ctag``/``make_ctag_str``/``make_addr`` in ``hexrays_cpp_reformatter.py``.
 """
 
+import re
 import ida_hexrays
 import ida_lines
+import ida_kernwin
 import ida_typeinf
 
 COLOR_ON = ida_lines.COLOR_ON
@@ -484,3 +495,51 @@ def normalize_casts(func, sv):
         sv[idx].line = sv[idx].line.replace(text, new_text, 1)
         changed += 1
     return changed
+
+
+# --- argument name annotations -----------------------------------------------
+
+#: One named-argument annotation, exactly as Hex-Rays prints it.  A pseudo
+#: address tag in the ``0x80000000`` range opens the annotation, the name and a
+#: colon sit between the colour tags ``\x01\x04\x01\x36\x04`` and
+#: ``\x02\x36:\x02\x04``, and a second pseudo tag ``0x80000000`` with an
+#: optional trailing space closes it: the tag byte ``\x01`` with the address
+#: colour code, ``(`` and the plain text ``000000008000000N``.
+_NAMED_ARG_RE = re.compile(
+    r"\x01\(0000000080000[0-9A-F]{3}"
+    r"\x01\x04\x01\x36\x04([A-Za-z_]\w*)"
+    r"\x02\x36:\x02\x04"
+    r"\x01\(0000000080000000 ?"
+)
+
+
+def normalize_named_args(func, sv):
+    """Drop the ``name:`` annotations Hex-Rays attaches to some arguments.
+
+    The annotation only restates an argument name for the reader; it is not
+    part of the expression and it cannot appear in C++ at all.  Deleting the
+    unit is tag neutral: the pseudo address tags and the colour tags around the
+    name go away together, and every other tag on the line keeps its byte for
+    byte position relative to the remaining text (see DEVIATIONS in
+    ``hexrays_cpp_reformatter.py`` on restoring colour from the original line).
+
+    Returns the number of annotations removed.  The pass is idempotent: a line
+    with no annotation left is never rewritten.
+    """
+    if func is None or sv is None:
+        return 0
+    try:
+        changed = 0
+        for i in range(sv.size()):
+            line = sv[i].line
+            new, n = _NAMED_ARG_RE.subn("", line)
+            if not n:
+                continue
+            sv[i].line = new
+            changed += n
+        return changed
+    except Exception as exc:
+        ida_kernwin.msg(
+            "[HexRays-CppFormatter] named-arg pass failed: %r\n" % (exc,)
+        )
+        return 0

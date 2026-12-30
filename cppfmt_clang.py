@@ -23,11 +23,13 @@ need not match the version string the Python bindings ask for.
 import os
 import collections
 import re
+import time
 import ida_nalt
 import ida_idaapi
 import ida_name
 import idc
 import ida_typeinf
+import idautils
 
 #: Flags for the C++ parse.  ``-fms-extensions`` because Hex-Rays emits
 #: Microsoft types and annotations; ``-ferror-limit=0`` so one pass reports
@@ -76,11 +78,53 @@ BASE = [
     "  __stub_val operator~() const;",
     "  __stub_val &operator++();",
     "  __stub_val &operator--();",
+    "  __stub_val operator++(int);",
+    "  __stub_val operator--(int);",
+    "  template <class T> __stub_val &operator+=(const T &);",
+    "  template <class T> __stub_val &operator-=(const T &);",
+    "  template <class T> __stub_val &operator*=(const T &);",
+    "  template <class T> __stub_val &operator/=(const T &);",
+    "  template <class T> __stub_val &operator%=(const T &);",
+    "  template <class T> __stub_val &operator&=(const T &);",
+    "  template <class T> __stub_val &operator|=(const T &);",
+    "  template <class T> __stub_val &operator^=(const T &);",
+    "  template <class T> __stub_val &operator<<=(const T &);",
+    "  template <class T> __stub_val &operator>>=(const T &);",
     "  __stub_val operator*() const;",
     "  __stub_val *operator->();",
     "  template <class T> T *operator->() const;",
     "  template <class... A> __stub_val operator()(A ...) const;",
     "};",
+    "template <class T> struct __stub_rb { typedef bool type; };",
+    "template <class T> struct __stub_rv { typedef __stub_val type; };",
+    "template <> struct __stub_rb<__stub_val> {};",
+    "template <> struct __stub_rv<__stub_val> {};",
+    "template <class T> typename __stub_rb<T>::type operator==(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rb<T>::type operator!=(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rb<T>::type operator<(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rb<T>::type operator>(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rb<T>::type operator<=(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rb<T>::type operator>=(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator+(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator-(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator*(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator/(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator%(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator&(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator|(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator^(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator<<(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator>>(const T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator+=(T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator-=(T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator*=(T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator/=(T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator%=(T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator&=(T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator|=(T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator^=(T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator<<=(T &, const __stub_val &);",
+    "template <class T> typename __stub_rv<T>::type operator>>=(T &, const __stub_val &);",
     "template <class... A> __stub_val __stub_fn(A ...);",
     "template <class... A> void *operator new(size_t, A ...);",
     "template <class... A> void *operator new[](size_t, A ...);",
@@ -101,6 +145,13 @@ BASE = [
     "#define __at(x)",
     "#define __offset(...)",
     "#define __spoils(x)",
+    "#define __shifted(type, n)",
+    "#define ADJ(x) (x)",
+    "#define SHIWORD(x) ((unsigned short)((x) >> 16))",
+    "#define SLOWORD(x) ((short)(x))",
+    "#define SLOBYTE(x) ((char)(x))",
+    "#define SBYTE1(x) (*(char *)&(x))",
+    "#define SBYTE2(x) (*((char *)&(x) + 1))",
 ]
 
 IDENT = re.compile(r"\b[A-Za-z_]\w*\b")
@@ -109,6 +160,9 @@ _TYPE_TAIL = re.compile(r"^(.*?)(\**)\s*(\w+)$", re.S)
 _FWD_ONLY = re.compile(r"^(struct|union|enum)\s+(\w+)$")
 _ALIAS = re.compile(r"^typedef\s+(\w+)\s+(\w+);$")
 _TAGDEF = re.compile(r"^(struct|union|enum)\s+(\w+)")
+_FNPTR_ALIAS = re.compile(
+    r"^(?P<head>.*?\(\s*(?:__\w+\s+)?\*\s*)(?P<name>\w+)(?P<tail>\s*\)\s*\(.*\))$", re.S)
+_ENUM_TAG_ALIAS = re.compile(r"^enum\s+(\w+)\s+(\w+)$")
 
 #: Spans that must not be scanned for identifiers or braces: literals and
 #: comments.  Hex-Rays prints both, and a brace or a name inside one is text.
@@ -147,6 +201,16 @@ _MISSING = [
 _MISSING_CTOR = re.compile(
     r"^no matching constructor for initialization of '(?:class |struct )?(\w+)'")
 
+# A Hex-Rays local whose declared type is an enum may be assigned a plain
+# ``int`` field: the decompiler prints the enum for the variable while the
+# structure field itself is typed ``int`` in the type library.  C++ rejects
+# that conversion, so the enum stub is replaced by an integer typedef and the
+# enumerators become integer constants.  The message names the enum.
+_ENUM_INT_MIX = re.compile(
+    r"^(?:assigning to|cannot initialize a variable of type|"
+    r"cannot initialize return object of type) '(\w+)' "
+    r"(?:from incompatible type|with an lvalue of type) 'int'$")
+
 # An out-of-line ctor/dtor definition whose class declares none: clang
 # synthesised one implicitly and defining it again is the error, so the class
 # needs an explicit declaration of the shape the definition has.  The message
@@ -177,15 +241,136 @@ def _til_decl(til, name):
         return None
 
 
+#: Enumerator name -> the enum types whose printed body defines it, in names
+#: order.  ``get_named_type_tid`` resolves an enumerator name, yet
+#: ``get_named_type`` with ``NTF_TYPE`` prints no declaration for one, so an
+#: enumerator met in expression position cannot be declared on its own: the
+#: enum that owns it is declared instead, which keeps the name a genuine
+#: constant expression as in the original source.
+_ENUM_MEMBERS = None
+
+
+def _enum_members():
+    """Map each type library enumerator name to the enums defining it."""
+    global _ENUM_MEMBERS
+    if _ENUM_MEMBERS is not None:
+        return _ENUM_MEMBERS
+    table = {}
+    try:
+        til = ida_typeinf.get_idati()
+        for tname in til.get_type_names() or []:
+            tif = til.get_named_type(tname)
+            if not tif or not tif.is_enum():
+                continue
+            ed = ida_typeinf.enum_type_data_t()
+            if not tif.get_enum_details(ed):
+                continue
+            for i in range(len(ed)):
+                table.setdefault(ed[i].name, []).append(tname)
+    except Exception:
+        table = {}
+    for owners in table.values():
+        owners.sort()
+    _ENUM_MEMBERS = table
+    return table
+
+
+#: A demangled symbol's base type, when it is entirely made of the arithmetic
+#: keywords.  The qualified name in the printed code (`CmdBar::rgtbitemNew`) is
+#: what the type library is looked up by, and it holds only the mangled symbol,
+#: so a qualified spelling has to be matched against the demangled names once.
+_QUALS = None
+_SCALAR_WORDS = set((
+    "int", "unsigned", "signed", "short", "long", "char", "bool",
+    "__int8", "__int16", "__int32", "__int64", "void"))
+_QU_SYM = re.compile(r"([A-Za-z_]\w*::[A-Za-z_]\w*)$")
+_AN_ACCESS = re.compile(r"^(private|protected|public):\s*")
+
+
+def _qualified_types():
+    """Map each ``Class::member`` spelling to its demangled base type.
+
+    Only symbols the database stores under their mangled name have a
+    qualified spelling in the printed pseudocode, and only a value of
+    arithmetic type can be spliced into a stub struct without making every
+    access on it a new diagnostic, so only those are returned.
+    """
+    global _QUALS
+    if _QUALS is not None:
+        return _QUALS
+    table = {}
+    try:
+        for _ea, mangled in idautils.Names():
+            if not mangled.startswith("?"):
+                continue
+            dem = ida_name.demangle_name(mangled, 0)
+            if not dem or "(" in dem:
+                continue
+            m = _QU_SYM.search(dem)
+            if not m:
+                continue
+            base = dem[:m.start()].strip()
+            base = _AN_ACCESS.sub("", base).strip()
+            words = IDENT.findall(base)
+            if not words or not all(w in _SCALAR_WORDS for w in words):
+                continue
+            if re.search(r"[*&\[\]()]", base):
+                continue
+            table[m.group(1)] = base
+    except Exception:
+        table = {}
+    _QUALS = table
+    return _QUALS
+
+
+def _strip_attr(text, name):
+    """Remove every ``name(...)``, matching the parentheses.
+
+    A plain ``[^)]*`` stops at the first closing parenthesis and would cut
+    ``__declspec(align(4))`` in half, leaving the stray ``)`` that made a
+    struct stub read ``struct) CLIP {...}``.
+    """
+    out = []
+    key = name + "("
+    i = 0
+    while True:
+        j = text.find(key, i)
+        if j < 0:
+            out.append(text[i:])
+            return "".join(out)
+        out.append(text[i:j])
+        k = j + len(key)
+        depth = 1
+        while k < len(text) and depth:
+            if text[k] == "(":
+                depth += 1
+            elif text[k] == ")":
+                depth -= 1
+            k += 1
+        i = k
+
+
 def _normalize(text):
     s = (text or "").strip()
     s = re.sub(r"\s*__tabform\([^)]*\)", "", s)
     s = re.sub(r"\s*__hidden\b", "", s)
-    s = re.sub(r"\s*__declspec\([^)]*\)", "", s)
+    s = _strip_attr(s, "__declspec")
     s = re.sub(r"\s*__fixed\([^)]*\)", "", s)
     s = re.sub(r"\s*__at\([^)]*\)", "", s)
     s = re.sub(r"\s*__offset\([^)]*\)", "", s)
+    # The same attributes also print in their short forms: a bare ``__off``
+    # or ``__udec`` suffix on a member, and an ``__enum(NAME)`` suffix naming
+    # the enum a field's underlying type came from.  None of them is C++,
+    # and left in place each one ends a member declaration early, which is
+    # what made 52 members read as "expected ';' at end of declaration
+    # list".
+    s = re.sub(r"\s*__(?:off|udec)\b(?!\s*\()", "", s)
+    s = re.sub(r"\s*__enum\([^)]*\)", "", s)
     s = s.replace("__cppobj", " ")
+    # IDA prints ``#<number>`` where the type library names no type for a
+    # member.  The hash token is not C++ and ends the member declaration
+    # early, so give the member the shared value stub as its type instead.
+    s = re.sub(r"#\d+\b", "__stub_val", s)
     # IDA prints vtable methods with a parameter literally named 'this',
     # which is a keyword in C++.  Rename it; the signature is unchanged.
     s = re.sub(r"\bthis\b", "this_", s)
@@ -246,6 +431,115 @@ def _fwdable(decl):
     return len(body) > 1 and body[0] in ("struct", "union") and "{" in decl
 
 
+def _is_type_name(name, decls):
+    """Whether `decls` declares `name` as a type (tag, typedef or class)."""
+    d = decls.get(name)
+    if not d:
+        return False
+    return d.startswith(("struct ", "union ", "enum ", "class ", "typedef "))
+
+
+def _elab_alias(name, decls):
+    """The tag spelling that replaces ``struct NAME`` for a typedef NAME.
+
+    The type library prints some of its own records through typedef names
+    (``struct CTL *``), which C++ rejects: an elaborated specifier cannot
+    name a typedef.  Following the alias to the struct tag it stands for
+    keeps the elaborated spelling valid.  A pointer typedef has no tag of
+    its own, so its bare name is the replacement.
+    """
+    d = (decls.get(name) or "").strip()
+    if not d.startswith("typedef"):
+        return None
+    m = re.match(r"typedef\s+(struct|union|enum)\s+(\w+)\s*(\*?)\s*(\w+);$", d)
+    if m and m.group(4) == name:
+        if m.group(3):
+            return name
+        return "%s %s" % (m.group(1), m.group(2))
+    m = re.match(r"typedef\s+(\w+)\s+(\w+);$", d)
+    if m and m.group(2) == name:
+        src = m.group(1)
+        sd = decls.get(src, "")
+        t = _TAGDEF.match(sd)
+        if t and "{" in sd and t.group(2) == src:
+            return "%s %s" % (t.group(1), src)
+        return name
+    return None
+
+
+def _fix_elaboration(text, decls):
+    """Spell ``struct NAME`` as the tag NAME's typedef actually stands for."""
+    def sub(m):
+        rep = _elab_alias(m.group(2), decls)
+        if not rep or rep == m.group(2):
+            return m.group(0)
+        return rep
+    return re.sub(r"\b(struct|union)\s+(\w+)\b", sub, text)
+
+
+def _qualify_shadowed(text, decls):
+    """Qualify a type name a member of the same name hides in its class.
+
+    A member called like its own type (``HHOOK HHOOK;``) hides that name
+    for the rest of the class body, so a later member written ``HHOOK f;``
+    reads as an unknown type.  Spelling the later uses ``::HHOOK`` reaches
+    the name at file scope and leaves the member's own name alone.
+    """
+    i = text.find("{")
+    if i < 0:
+        return text
+    head, body = text[:i + 1], text[i + 1:]
+    toks = [(m.start(), m.end(), m.group(0)) for m in IDENT.finditer(body)]
+    guard = {}
+    depth_p = depth_b = 0
+    prev_e = 0
+    for k, (s, e, t) in enumerate(toks):
+        seg = body[prev_e:s]
+        depth_p += seg.count("(") - seg.count(")")
+        depth_b += seg.count("{") - seg.count("}")
+        prev_e = e
+        # Only class scope counts, and only outside a parameter list: an
+        # unnamed parameter of type T inside a vtable member's signature
+        # does not hide anything.
+        if depth_p or depth_b:
+            continue
+        if not _is_type_name(t, decls):
+            continue
+        # A member hides a type name only when the token really is that
+        # member's own declarator name, so the token before it (past any
+        # array or pointer stars) must itself be a known type name.
+        j = k - 1
+        while j >= 0 and toks[j][2] in ("*", "&"):
+            j -= 1
+        if j < 0:
+            continue
+        pt = toks[j][2]
+        if pt in ("struct", "union", "enum", "typedef"):
+            continue
+        if not _is_type_name(pt, decls):
+            continue
+        if body[e:e + 1] not in (";", "[", ",", "="):
+            continue
+        guard[t] = max(guard.get(t, 0), e)
+    if not guard:
+        return text
+    out = []
+    pos = 0
+    for k, (s, e, t) in enumerate(toks):
+        if t not in guard or s < guard[t]:
+            continue
+        pre = body[:s].rstrip()
+        if pre.endswith(("::", ".", "->")):
+            continue
+        if re.search(r"\b(?:struct|union|enum|typedef)$", pre):
+            continue
+        out.append(body[pos:s])
+        out.append("::" + t)
+        pos = e
+    out.append(body[pos:])
+    return head + "".join(out)
+
+
 def _enum_base(rest, body):
     """The `` : <type>`` clause to keep on an enum, or ``""``.
 
@@ -267,6 +561,13 @@ def _enum_base(rest, body):
 def _as_declaration(text, name):
     """Turn one printed TIL declaration into C++ for `name`, or None."""
     s = _normalize(text)
+    # The type library prints a record type whose whole definition is itself
+    # const-qualified (``const struct {...} tagCMD``).  C++ would then make
+    # the name a const-qualified record, so a local of that type could be
+    # neither default-initialised nor assigned.  The qualifier carries no
+    # layout information and the stub only needs the members to resolve, so
+    # drop it when a struct/union/enum follows.
+    s = re.sub(r"^(?:const|volatile)\s+(?=(?:struct|union|enum)\b)", "", s)
     if not s:
         return None
     m = _FWD_ONLY.match(s)
@@ -278,6 +579,14 @@ def _as_declaration(text, name):
     if s.startswith("enum"):
         m = _BRACE.match(s)
         if not m:
+            # ``enum tagX NAME`` names an enum the type library keeps under
+            # another tag; forward declare the tag so the elaborated use
+            # resolves and mint the alias.  _link() then fetches the tag's
+            # real enumerators.
+            m2 = _ENUM_TAG_ALIAS.match(s)
+            if m2 and m2.group(1) != name:
+                tag = m2.group(1)
+                return "enum %s; typedef enum %s %s;" % (tag, tag, name)
             return None
         head, body, tail = m.group(1), m.group(2), m.group(3)
         tgt = tail or name
@@ -318,6 +627,14 @@ def _as_declaration(text, name):
     m = _TYPE_TAIL.match(s)
     if m and m.group(3) == name and m.group(1).strip():
         return "typedef %s %s%s;" % (m.group(1).strip(), m.group(2), name)
+    # A function-pointer typedef: RET (__cc *NAME)(ARGS).  Neither of the
+    # tail patterns above can see NAME, because the argument list follows
+    # it, so the type library's own spelling is copied into a typedef.  The
+    # call-convention token is valid inside a typedef for clang, so only the
+    # missing ``typedef ... ;`` wrapper needs adding.
+    m = _FNPTR_ALIAS.match(s)
+    if m and m.group("name") == name:
+        return "typedef %s%s%s;" % (m.group("head"), name, m.group("tail"))
     return None
 
 
@@ -499,6 +816,14 @@ class StubBuilder(object):
         self.decls = {}
         self.members = {}
         self.funcmembers = {}
+        # members clang reported missing on an object whose type is still a
+        # value stub: they belong to ``struct __stub_val``, which every value
+        # stub is declared as, so they are spliced into its body.
+        self.valmembers = set()
+        # a data member spliced into a stubbed class keeps the type the symbol
+        # table gives it when that type is a plain arithmetic one; a pointer
+        # or class member would make the access a diagnostic instead.
+        self.member_types = {}
 
     # -- what to emit for a name ------------------------------------------
     def _symbol_decl(self, name):
@@ -565,6 +890,94 @@ class StubBuilder(object):
             return True
         return False
 
+    def relax_enum_to_int(self, name, body=""):
+        """Declare enum `name` as an integer alias plus named constants.
+
+        Hex-Rays may title a local with an enum type while the value it
+        receives comes from a structure field the type library types ``int``.
+        C++ rejects that conversion.  Typing the enum as an integer alias and
+        each enumerator as a matching constant keeps every name usable (a
+        ``case`` label still resolves) while allowing plain integer operands.
+        Returns True when the declaration was rewritten.
+        """
+        decl = self.decls.get(name)
+        if not decl or not decl.startswith("enum"):
+            return False
+        i, j = decl.find("{"), decl.rfind("}")
+        if i < 0 or j < i or name not in IDENT.findall(decl[:i]):
+            return False
+        # an elaborated ``enum NAME`` specifier needs a real enum tag, which
+        # an integer alias cannot provide
+        elab = re.compile(r"\benum\s+%s\b" % re.escape(name))
+        if elab.search(body):
+            return False
+        for other, text in self.decls.items():
+            if other != name and elab.search(text):
+                return False
+        pairs = []
+        for item in decl[i + 1:j].split(","):
+            item = item.strip()
+            if not item:
+                continue
+            mm = re.match(r"^(\w+)\s*(?:=\s*(.+))?$", item, re.S)
+            if not mm:
+                return False
+            pairs.append((mm.group(1), (mm.group(2) or "").strip()))
+        if not pairs:
+            return False
+        width_hi = -1
+        width_lo = 0
+        for _en, val in pairs:
+            if not val:
+                continue
+            try:
+                v = int(val, 0)
+            except ValueError:
+                continue
+            width_hi = max(width_hi, v)
+            width_lo = min(width_lo, v)
+        if width_hi > 0x7FFFFFFFFFFFFFFF or width_lo < -0x8000000000000000:
+            return False
+        if width_hi > 0x7FFFFFFF or width_lo < -0x80000000:
+            itype = "long long"
+        else:
+            itype = "int"
+        self.decls[name] = "typedef %s %s;" % (itype, name)
+        nxt = 0
+        for en, val in pairs:
+            text = val or str(nxt)
+            try:
+                nxt = int(text, 0) + 1
+            except ValueError:
+                nxt += 1
+            self.decls[en] = "static const %s %s = %s;" % (itype, en, text)
+        return True
+
+    def _enum_owner(self, name):
+        """The enum to declare so `name` is a real enumerator constant.
+
+        An enumerator is not a type of its own, so the type library prints no
+        declaration for it; the enum that holds it is what makes the name a
+        constant expression (`case PIT_3_Form_MDIForm:` and the like).  An
+        enum already declared with this name in its body is reused, so two
+        names from one enum never declare it twice.
+        """
+        owners = _enum_members().get(name)
+        if not owners:
+            return None
+        for owner in owners:
+            cur = self.decls.get(owner)
+            if cur and "{" in cur and name in IDENT.findall(cur):
+                return owner
+        for owner in owners:
+            if owner in self.decls:
+                continue
+            decl = self._from_til(owner)
+            if decl and name in IDENT.findall(decl):
+                self.decls[owner] = decl
+                self._link(decl, owner)
+                return owner
+        return None
     def add_value(self, name):
         """A name first seen in expression position may still be a type."""
         if name in self.decls:
@@ -573,12 +986,20 @@ class StubBuilder(object):
         if decl:
             self.decls[name] = decl
             self._link(decl, name)
-        else:
+        elif self._enum_owner(name) is None:
             self.decls[name] = "__stub_val %s;" % name
         return True
 
     def upgrade(self, name):
-        """Replace a value stub with the type it turns out to be."""
+        """Replace a value stub with the type it turns out to be.
+
+        The name was first met in expression position, so it got a value
+        stub.  A diagnostic now says it is used as a class or namespace
+        qualifier (``Name::member``), which a value stub cannot satisfy.  A
+        type from the type library wins; otherwise an empty class definition
+        replaces the stub, which gives later ``no member named`` diagnostics
+        a body to splice their members into.
+        """
         cur = self.decls.get(name)
         if cur is None or cur.startswith("__stub_val"):
             decl = self._from_til(name)
@@ -586,12 +1007,19 @@ class StubBuilder(object):
                 self.decls[name] = decl
                 self._link(decl, name)
                 return True
-            if cur is None:
-                self.decls[name] = "struct %s;" % name
-                return True
+            self.decls[name] = "struct %s { };" % name
+            return True
         return False
 
     def add_member(self, owner, member):
+        if owner == "__stub_val":
+            # the object's type is a value stub, whose member is unknown:
+            # give the shared value stub type that member so the access is
+            # legal, instead of retrying forever on a struct with no body.
+            if member in self.valmembers:
+                return False
+            self.valmembers.add(member)
+            return True
         if owner not in self.decls:
             self.add_type(owner)
         d = self.decls.get(owner)
@@ -601,6 +1029,12 @@ class StubBuilder(object):
         if member in lst:
             return False
         lst.append(member)
+        # the printed code spells a qualified member as ``Class::member``, and
+        # the type library holds only the mangled symbol, so a scalar type is
+        # looked up through the demangled names instead of the stub default.
+        ty = _qualified_types().get("%s::%s" % (owner, member))
+        if ty:
+            self.member_types[(owner, member)] = ty
         return True
 
 
@@ -637,14 +1071,23 @@ class StubBuilder(object):
             ms = self.members.get(name)
             if ms and "{" in d:
                 i = d.index("{")
-                d = d[:i + 1] + " ".join(
-                    "static __stub_val %s;" % m for m in ms) + d[i + 1:]
+                ins = []
+                for m in ms:
+                    if "%s::%s" % (name, m) in d:
+                        # the declaration itself spells ``Owner::member`` as a
+                        # type, so the name is nested, not a data member: a
+                        # nested typedef of the value stub resolves that use.
+                        ins.append("typedef __stub_val %s;" % m)
+                    else:
+                        ins.append("static %s %s;" % (self.member_types.get(
+                            (name, m), "__stub_val"), m))
+                d = d[:i + 1] + " ".join(ins) + d[i + 1:]
             fs = self.funcmembers.get(name)
             if fs and "{" in d:
                 i = d.index("{")
                 d = d[:i + 1] + " ".join(
                     fs[k] for k in sorted(fs)) + d[i + 1:]
-            return d
+            return _qualify_shadowed(d, self.decls)
 
         def emit(n, stack):
             if n in emitted or n not in self.decls or n in stack:
@@ -652,20 +1095,19 @@ class StubBuilder(object):
             stack.add(n)
             text = body_of(n)
             hard = value_deps(text, n, self.decls)
-            soft = [dep for dep in IDENT.findall(text)
-                    if dep != n and dep in self.decls and dep not in hard]
-            # A by-value dependency must be complete first; a pointer or
-            # parameter dependency only needs its forward declaration, so it
-            # can be emitted afterwards and never has to break a cycle.
+            # A by-value dependency must be complete first.  Pointer-only
+            # dependencies are already covered by the forward declarations
+            # above, so they are deliberately not walked from here: doing so
+            # used to drag an unrelated, still-unfinished subtree into the
+            # middle of this one (Project -> ... -> DblLstBase ->
+            # DblLstBaseVtbl_u -> ... -> DblLstElm -> Projitemdef -> Project),
+            # so DblLstElm was emitted before DblLstBase was ever completed
+            # and every by-value member of that family became an
+            # incomplete-type error.  The outer loop emits them later.
             for dep in sorted(hard):
                 emit(dep, stack)
-            # Emit this declaration now that what it embeds by value is
-            # complete, then walk the pointer-only dependencies: those need
-            # nothing but a forward declaration, so they can safely follow.
             emitted.add(n)
             defs.append(body_of(n))
-            for dep in soft:
-                emit(dep, stack)
             stack.discard(n)
 
         for n in sorted(self.decls):
@@ -714,13 +1156,28 @@ class StubBuilder(object):
                 return
             seen_af.add(n)
             alias_fwd(src)
+            # An alias may only name a tag its own source has already
+            # typedef'd, so a source declared as ``typedef struct TAG SRC;``
+            # contributes that typedef ahead of the alias that uses it.
+            mt = re.search(r"\btypedef\s+(struct|union)\s+(\w+)\s+(\w+)\s*;",
+                           self.decls.get(src, ""))
+            if mt and mt.group(3) == src:
+                lead = "typedef %s %s %s;" % (mt.group(1), mt.group(2), src)
+                if lead not in alias_fwds:
+                    alias_fwds.append(lead)
             alias_fwds.append("typedef %s %s;" % (src, n))
 
         for n in sorted(cyc):
             alias_fwd(n)
         for n in sorted(self.decls):
             emit(n, set())
-        return "\n".join(list(BASE) + fwds + alias_fwds + defs)
+        base = list(BASE)
+        if self.valmembers:
+            ins = ["  static __stub_val %s;" % m for m in sorted(self.valmembers)]
+            base = base[:base.index("struct __stub_val {") + 1] + ins + \
+                   base[base.index("struct __stub_val {") + 1:]
+        return _fix_elaboration(
+            "\n".join(base + fwds + alias_fwds + defs), self.decls)
 
     # -- the diagnostic loop ---------------------------------------------
     def run(self, body, args, index, max_rounds=40):
@@ -732,11 +1189,19 @@ class StubBuilder(object):
         """
         body = _legalize_this_param(body)
         rounds = []
+        started = time.time()
         for _rnd in range(max_rounds):
+            if _over_budget(started):
+                # Out of time: stop asking clang for more stubs.  The caller
+                # gets the diagnostics of the last completed round together
+                # with a short round list, which is how an unfinished pass is
+                # told apart from one that converged.
+                break
             src = self.preamble() + "\n" + body
             before = (dict(self.decls),
                       dict((k, list(v)) for k, v in self.members.items()),
-                      dict((k, dict(v)) for k, v in self.funcmembers.items()))
+                      dict((k, dict(v)) for k, v in self.funcmembers.items()),
+                      set(self.valmembers))
             tu = index.parse("t.cpp", args=args,
                              unsaved_files=[("t.cpp", src)])
             diags = list(tu.diagnostics)
@@ -767,6 +1232,11 @@ class StubBuilder(object):
                     found = _implicit_decl(tu, kind)
                     if found:
                         self.add_funcmember(found[0], found[1], found[2])
+                    continue
+                m = _ENUM_INT_MIX.match(msg)
+                if m and self.relax_enum_to_int(m.group(1), body):
+                    # the enum was rewritten as an integer alias, which is a
+                    # declaration change: re-parse with it and reassess
                     continue
                 m = None
                 for rx in _MISSING:
@@ -799,6 +1269,7 @@ class StubBuilder(object):
             # otherwise keep the loop spinning until the round limit.
             added = sum(1 for k, v in self.decls.items()
                         if before[0].get(k) != v)
+            added += len(self.valmembers - before[3])
             for store, snap in ((self.members, before[1]),
                                 (self.funcmembers, before[2])):
                 added += sum(1 for k, v in store.items() if snap.get(k) != v)
@@ -853,6 +1324,21 @@ def _index(ci):
     if _INDEX is None:
         _INDEX = ci.Index.create()
     return _INDEX
+
+
+#: Wall-clock seconds a stub pass may spend before it stops and reports the
+#: diagnostics it has.  The round loop is bounded by ``max_rounds`` as well,
+#: but only a time cap survives a function whose every round is expensive:
+#: a 900-line function needs 14 rounds and about 4.5 s on this machine, and a
+#: pass interrupted by the caller's time budget used to return zero errors,
+#: which reads like a clean compile.  Stopping here at least leaves the
+#: diagnostics of the last completed round for the caller to report.
+STUB_BUDGET_SECONDS = 20.0
+
+
+def _over_budget(started):
+    """True when a stub pass that began at ``started`` has run out of time."""
+    return (time.time() - started) > STUB_BUDGET_SECONDS
 
 
 def _warn(message):
@@ -911,6 +1397,17 @@ def check_function(text, max_rounds=40):
     libclang is unavailable, so callers can tell that case apart by testing
     the preamble as well.
 
+    Raises :class:`ClangCheckIncomplete` when the stub pass could not run to
+    completion (time budget exhausted, round limit reached while stubs were
+    still being added, or an exception inside the bindings).  That case must
+    not look like a clean compile, so it is an error rather than an empty list.
+
+    Returns ``(errors, preamble, stubs)``: the error diagnostics that remain
+    once clang stops reporting unknown names, the stub preamble that was
+    needed, and the number of stub declarations.  ``errors`` is empty when
+    libclang is unavailable, so callers can tell that case apart by testing
+    the preamble as well.
+
     ``stubs`` counts the top-level stub declarations, one per name clang
     reported unknown.  A member spliced into an already-stubbed struct body
     (its data members and any member function declaration added for an
@@ -922,11 +1419,21 @@ def check_function(text, max_rounds=40):
         return [], "", 0
     builder = StubBuilder()
     try:
-        tu, diags, _rounds = builder.run(text, PARSE_ARGS,
-                                          _index(ci), max_rounds)
+        tu, diags, rounds = builder.run(text, PARSE_ARGS,
+                                        _index(ci), max_rounds)
     except Exception as exc:
         _warn("stub pass failed: %r" % (exc,))
-        return [], "", 0
+        raise ClangCheckIncomplete("stub pass interrupted: %r" % (exc,))
+    # ``rounds`` records (diagnostics, stubs_added) per round.  A pass cut
+    # short by the time budget ends with an empty list (it broke before the
+    # first round) or before ``max_rounds`` with its last round still adding
+    # stubs.  In both cases the diagnostics it carries are only the ones clang
+    # had reached; reporting them as final would answer for the interruption
+    # rather than for the text.
+    if not rounds or (len(rounds) < max_rounds and rounds[-1][1] > 0):
+        raise ClangCheckIncomplete(
+            "stub pass stopped after %d round(s), %d diagnostic(s) left"
+            % (len(rounds), len(diags)))
     npre = len(builder.preamble().split("\n"))
     # ``diags`` are libclang diagnostics owned by ``tu``, which is released as
     # soon as this function returns.  Copy them into plain records here, while
@@ -935,6 +1442,16 @@ def check_function(text, max_rounds=40):
     errs = [_snapshot(d) for d in diags if d.location.line > npre]
     del tu
     return errs, builder.preamble(), len(builder.decls)
+
+
+class ClangCheckIncomplete(RuntimeError):
+    """Raised when the stub pass could not run to completion.
+
+    An incomplete pass has no trustworthy diagnostic list: the names clang
+    would still have complained about are the ones the pass never got to
+    stub.  Returning an empty error list in that state would be read as a
+    clean compile, so :func:`check_function` raises this instead.
+    """
 
 
 def _call_counts(tu):

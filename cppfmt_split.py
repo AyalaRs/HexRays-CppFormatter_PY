@@ -21,10 +21,10 @@ behind::
     if ( MsoOffice_dword_309C271C == 0 )     if ( MsoOffice_dword_309C271C == 0 )
     {                                        {
       ... 100 statements ...                   {
-                                                 int st = MsoFInitOffice_part1(...);
+                                                 int st_part1 = MsoFInitOffice_part1(...);
                                                    ...
-                                                 if ( st == 1 ) goto LABEL_52;
-                                                 if ( st == 2 ) return 0;
+                                                 if ( st_part1 == 1 ) goto LABEL_52;
+                                                 if ( st_part1 == 2 ) return 0;
                                                }
       ...                                      ...
     }                                        }
@@ -32,7 +32,7 @@ behind::
 and, appended after the caller's closing brace::
 
     // MsoFInitOffice_part1: split out of MsoFInitOffice (0x306C1E11) by HexRays-CppFormatter.
-    //   actions: 1 = goto LABEL_52, 2 = return 0
+    //   status: 0 = continue, 1 = goto LABEL_52, 2 = return 0
     int __cdecl MsoFInitOffice_part1(TYPE *pX, int &counter)
     {
       _BYTE abyDibBits[288];        // moved here: used only by this part
@@ -75,6 +75,9 @@ Restrictions (a region is only extracted when all of them hold)
 * it defines no label, contains no ``case``/``default``, and every
   ``break``/``continue`` in it is enclosed by a loop (or switch) that lies
   entirely inside the region;
+* a whole ``case`` arm is the one exception, and only when the per-arm search
+  takes it as a single unit: the arm's trailing ``break`` leaves the caller's
+  ``switch`` and travels back as a status;
 * the caller keeps at least one statement outside the run, and the number of
   parameters fits :data:`MAX_PARAMS`;
 * no local the region touches is one whose declaration the pass cannot read
@@ -112,6 +115,56 @@ and within a tier the one holding the most statements, so the caller gets
 shortest soonest.  The pass repeats (up to :data:`MAX_SPLITS` helpers per call)
 until the body is no longer hot or no calm run is left.
 
+Per-``case`` arms
+-----------------
+
+A ``switch`` arm is a run the ordinary search can never cut: every arm starts
+at a ``case`` label, and the label rule refuses to split across a label run.
+The per-arm search therefore offers one more candidate per arm of every
+``switch`` in the body, on top of -- never instead of -- the whole-run
+candidates, so a run that is a complete arm is split as a unit while the
+``switch`` itself stays in the caller.
+
+An arm is admitted only when it is the whole body of one ``case`` (or a label
+group ending in one), its statements parse as a single block at the label
+indent plus two, its size lies between :data:`MIN_EXTRACT_STMTS` and
+:data:`MAX_EXTRACT_STMTS`, and it is calm.  Two further refusals keep the
+control flow intact:
+
+* no ``goto`` inside the arm may target a label defined in a *sibling* arm of
+  the same ``switch`` (checked against the labels it references), because the
+  jump would then cross a ``case`` boundary once the arm moves; the arm is
+  skipped instead;
+* the arm's own trailing ``break`` is the only ``break`` allowed to leave the
+  region: it becomes a status the caller turns back into ``break;`` at the
+  call site.
+
+``case`` values, ``default`` labels and the ``switch`` header stay where they
+were, so the emitted switch remains a valid C++ ``switch`` statement.
+
+Recognition follows the shape the compiler emitted, not printed ``switch`` text.
+Three shapes are recognised and all three feed the same per-arm search:
+
+* contiguous case values compile to a jump table, printed back as a ``switch``
+  with its ``case`` labels at one indent column (:func:`_case_groups`);
+* scattered values compile to a subtraction ladder, one ``v = base - N;`` per
+  case each followed by a same-level ``v == 0`` / ``v != 0`` test, the case
+  value being the running sum of the deltas subtracted so far plus the tested
+  constant (:func:`_delta_steps`, :func:`_delta_chains`, :func:`_delta_groups`,
+  :func:`_delta_arms`); such a group has no label column and each arm sits at
+  the indent of its own branch;
+* values the compiler tested one by one print as repeated ``if ( expr == K )``
+  / ``else if ( expr != K )`` guards on one identical non-compound expression
+  (:func:`_lit_groups`), where :data:`_LIT_KEY_TOKENS` refuses a compound left
+  operand.
+
+Measured on the targets, ``CmdFDispatchCommand`` (0x510273) gives 3
+``_case_groups`` entries, one per ``switch`` in the body: the outer switch has 69
+arms over the 189 printed labels of its body (a run of consecutive labels is one
+arm), and the two switches nested inside it have 6 and 27 arms.  It also gives 1
+``_lit_groups`` group of 10 arms, with no ladder: its three ``- N`` assignments
+feed callee arguments, not a same-level guard.
+
 The candidate actually emitted is checked as text before the host is touched:
 its braces, parentheses and brackets must balance, it must do more than repeat
 the declarations it moved, it may name no host local it was not passed, and
@@ -146,15 +199,15 @@ MIN_EXTRACT_STMTS = 6
 MAX_EXTRACT_STMTS = 120
 
 #: Helpers created for one function in one call of the pass.
-MAX_SPLITS = 8
+MAX_SPLITS = 32
 
-#: ``MAX_SPLITS`` is a readability limit rather than the binding constraint:
-#: once it is raised past about 16 the pass starts spending its budget on
-#: lower-ranked runs.  Measured over 9 hot functions of this corpus, 8 and 16
-#: helpers per call each need at most ``SOFT_PARAMS`` parameters, while 32
-#: helpers reach 18 parameters (27 of 130 helpers over ``SOFT_PARAMS``).
-#: When a body is still hot after the loop, its remaining complexity comes from
-#: runs the candidate rules reject (labels, goto targets, case bodies).
+#: ``MAX_SPLITS`` is a safety limit rather than the binding constraint: the pass
+#: stops on its own when no candidate is left, and no run needing more than
+#: ``MAX_PARAMS`` parameters is ever taken.  The per-``case`` arm helpers arrive
+#: only after the whole-run helpers, so a body with many short cases needs room:
+#: measured over the two target functions and two Mso97rt subjects, the pass
+#: stops after 12, 9 and 25 helpers, and the widest helper -- a 21-statement
+#: switch arm with a ``break`` exit -- takes 13 parameters.
 
 #: A run needing at most this many parameters is preferred.
 SOFT_PARAMS = 6
@@ -203,9 +256,34 @@ _COND_GOTO_RE = re.compile(
     r"^if\s*\((.*)\)\s*goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$")
 _HELPER_CALL_RE = re.compile(r"\b[A-Za-z_]\w*_part\d+\s*\(")
 
+#: A scattered ``switch`` compiles to a nested subtraction ladder: the compiler
+#: subtracts one case delta per test and jumps past the next test when the
+#: difference is not zero.  The value of a test is the running sum of the
+#: deltas subtracted so far plus the constant the guard compares against.
+_DELTA_ASSIGN_RE = re.compile(
+    r"^([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*-\s*(\d+)\s*;$")
+_INT_EQ_RE = re.compile(r"^if\s*\(\s*([A-Za-z_]\w*)\s*==\s*(\d+)\s*\)$")
+_INT_NE_RE = re.compile(r"^if\s*\(\s*([A-Za-z_]\w*)\s*!=\s*(\d+)\s*\)$")
+#: ``if ( expr == K )`` / ``else if ( expr != K )``: one arm of a switch whose
+#: case values the compiler tested individually rather than through a ladder.
+_LIT_COND_RE = re.compile(
+    r"^(?:else\s+)?if\s*\(\s*(.+?)\s*(==|!=)\s*"
+    r"(-?(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*)\s*\)$")
+#: Tokens that mark a left operand as a compound expression rather than the one
+#: value a dispatch tests: ``x == 1 && y`` is a boolean, not a ``case`` guard.
+_LIT_KEY_TOKENS = ("&&", "||", "==", "!=", "<", ">", "?", ":", "+", "-",
+                   "*", "/")
+
 _FNPTR_DECL_RE = re.compile(
     r"\(\s*(?:__[A-Za-z0-9_]+\s+)?\*+\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\(")
 _TYPE_TEXT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_:\s\*]*$")
+
+#: IDA's own declarator forms the pass cannot express in C++.
+#: ``__shifted(T,n)`` marks a pointer the decompiler knows to be adjusted and
+#: prints the adjusted type inside the declarator: ``T *__shifted(T,2) name;``.
+#: The declared name sits after the parenthesised form, so it is stripped away
+#: by :func:`_opaque_decl_name` instead of being read as a function call.
+_DECL_QUALIFIER_RE = re.compile(r"(?:__shifted|__unaligned)\s*\([^()]*\)")
 _WRITE_TAIL = (
     r"(?:[+\-*/%&|^]|<<|>>)?=(?!=)|\+\+|--")
 _QUALIFIERS = ("const", "volatile", "unsigned", "signed", "struct", "class",
@@ -625,22 +703,34 @@ def _parse_decl_line(text):
 
 
 def _opaque_decl_name(text):
-    """The declared name of a function-pointer local, or None.
+    """The declared name of a declaration the pass cannot type, or None.
 
-    Hex-Rays prints such a local as ``int (__stdcall *name)(args);``: the name
-    sits inside the declarator, so :func:`_parse_decl_line` rejects the line.
-    The line is still a declaration and belongs to the declaration block.
+    Two IDA spellings put the name inside the declarator.  A function-pointer
+    local is printed as ``int (__stdcall *name)(args);``; an adjusted pointer as
+    ``T *__shifted(T,2) name;``.  :func:`_parse_decl_line` rejects both, yet each
+    line is still a declaration and belongs to the declaration block: leaving
+    one out would end the block early and turn every local below it into a body
+    statement.  Their names are reported so no run touching one is split.
     """
     code = _code(text)
     if not code.endswith(";"):
         return None
     m = _FNPTR_DECL_RE.search(code)
-    if m is None:
+    if m is not None:
+        atype = code[:m.start()].strip()
+        if not atype or not _TYPE_TEXT_RE.match(atype):
+            return None
+        return m.group(1)
+    m = _DECL_QUALIFIER_RE.search(code)
+    if m is None or "=" in code:
         return None
-    atype = code[:m.start()].strip()
-    if not atype or not _TYPE_TEXT_RE.match(atype):
+    head = code[:m.start()].strip()
+    if not head or not _TYPE_TEXT_RE.match(head):
         return None
-    return m.group(1)
+    tail = _ident_tail(code[:-1].rstrip())
+    if tail is None:
+        return None
+    return tail[0]
 
 
 def _declarations(pre, open_idx, close_idx):
@@ -969,7 +1059,7 @@ def _run_has_logic(pre, first, last):
 class _Cand(object):
     __slots__ = ("first", "last", "stmts", "indent", "params", "args",
                  "moved", "status", "ret_type", "call_ret", "tier", "actions",
-                 "renames")
+                 "renames", "arm_indent", "body_tail")
 
     def __init__(self):
         self.first = self.last = self.stmts = self.indent = 0
@@ -980,7 +1070,9 @@ class _Cand(object):
         self.ret_type = "void"
         self.call_ret = False
         self.tier = 2
-        self.actions = []        # ("goto", label) / ("return", text)
+        self.actions = []        # ("goto", label) / ("return", text) / ("break", None)
+        self.arm_indent = None   # body indent of the ``case`` arm a run came from
+        self.body_tail = False   # the run ends the caller's body, so status 0 falls off it
         self.renames = {}        # parameter name -> legal name inside the helper
 
 
@@ -1000,15 +1092,351 @@ def _arr_ref_decl(atype, name, arr):
     return "%s (&%s)[%s]" % (atype, name, inner)
 
 
+_BREAK_STMT_RE = re.compile(r"^break\s*;\s*$")
+
+
+def _delta_steps(pre):
+    """Every ``v = base - N;`` step that a same-level ``v == 0`` / ``v != 0``
+    guard follows, as a dict, in line order.
+
+    The compiler turns a ``switch`` whose case values are scattered into such a
+    ladder: one ``sub`` per case, followed by a single equality test on the
+    difference.  The recorded ``sub`` is the delta the step subtracts.
+    """
+    n = len(pre)
+    out = []
+    for k in range(n):
+        m = _DELTA_ASSIGN_RE.match(_code(pre[k]))
+        if not m:
+            continue
+        var, base, sub = m.group(1), m.group(2), int(m.group(3))
+        j = _next_ne(pre, k + 1, n)
+        if j is None or _indent(pre[j]) != _indent(pre[k]):
+            continue
+        g = _INT_EQ_RE.match(_code(pre[j]))
+        pol = "=="
+        if g is None:
+            g = _INT_NE_RE.match(_code(pre[j]))
+            pol = "!="
+        if g is None or g.group(1) != var:
+            continue
+        out.append({"k": k, "var": var, "base": base, "sub": sub,
+                    "g": j, "pol": pol, "off": int(g.group(2)),
+                    "ind": _indent(pre[k])})
+    return out
+
+
+def _delta_chains(pre):
+    """Walk of ``_delta_steps`` per ladder, in line order.
+
+    A step links to the next one whose base operand is this step's own
+    variable, so a chain starts at a step no earlier step feeds and runs while
+    each ``sub`` consumes the previous difference.  Each walk is a list of
+    ``(step, value)``, the value being the running delta sum plus the constant
+    the guard tests.  A single unlinked step is not a ladder and is dropped.
+    """
+    steps = _delta_steps(pre)
+    if len(steps) < 2:
+        return []
+    out = []
+    for s0 in steps:
+        if any(o is not s0 and o["k"] < s0["k"] and s0["base"] == o["var"]
+               for o in steps):
+            continue
+        cur, acc, seq, seen = s0, 0, [], set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            acc += cur["sub"]
+            seq.append((cur, acc + cur["off"]))
+            nxt = None
+            for o in steps:
+                if o is cur or o["k"] <= cur["g"]:
+                    continue
+                if o["base"] == cur["var"]:
+                    nxt = o
+                    break
+            cur = nxt
+        if len(seq) >= 2:
+            out.append(seq)
+    return out
+
+
+def _guard_branch(pre, g):
+    """``(body_first, body_last, braced, close, tail)`` of the branch an
+    ``if`` guard at line ``g`` opens, or None when there is none.
+
+    ``tail`` is the last line the branch occupies: the closing brace of a
+    braced branch, or the last line of an unbraced statement.  Sizing an
+    unbraced body through ``_parse_unit`` is what keeps a nested ``if`` / loop
+    whole; ``_stmt_end`` alone stops at its header.
+    """
+    n = len(pre)
+    gi = _indent(pre[g])
+    b = _next_ne(pre, g + 1, n)
+    if b is None:
+        return None
+    if _code(pre[b]) == "{" and _indent(pre[b]) == gi:
+        close = _find_close(pre, b, n, gi)
+        if close is None:
+            return None
+        return b + 1, close - 1, True, close, close
+    if _indent(pre[b]) <= gi:
+        return None
+    u = _parse_unit(pre, b, n, gi)
+    return b, u.end, False, None, u.end
+
+
+def _trim(pre, b1, b2):
+    """Shrink ``b1..b2`` past blank lines, both ends included."""
+    while b1 is not None and b2 is not None and b1 <= b2 and not pre[b1].strip():
+        b1 += 1
+    while b1 is not None and b2 is not None and b1 <= b2 and not pre[b2].strip():
+        b2 -= 1
+    if b1 is None or b2 is None or b1 > b2:
+        return None, None
+    return b1, b2
+
+
+def _delta_arms(pre, seq):
+    """One arm per ladder step: ``(value, guard_line, arm_first, arm_last)``.
+
+    An ``== 0`` step owns the branch its guard opens.  A ``!= 0`` step is the
+    else of everything that is left, which the compiler writes either as an
+    explicit ``else`` block or as the statements that fall out after the
+    guard's own branch; the residual arm therefore ends before the next ladder
+    step, a closing brace or an ``else``.
+    """
+    n = len(pre)
+    out = []
+    for (st, val) in seq:
+        g = st["g"]
+        gi = _indent(pre[g])
+        br = _guard_branch(pre, g)
+        if br is None:
+            continue
+        b1, b2, _braced, _close, tail = br
+        if st["pol"] == "!=":
+            e = _next_ne(pre, tail + 1, n)
+            if e is not None and _indent(pre[e]) == gi and \
+                    _code(pre[e]).startswith("else"):
+                eb = _next_ne(pre, e + 1, n)
+                if eb is None:
+                    continue
+                if _indent(pre[eb]) == gi and _code(pre[eb]) == "{":
+                    ec = _find_close(pre, eb, n, gi)
+                    if ec is None:
+                        continue
+                    b1, b2 = eb + 1, ec - 1
+                else:
+                    b1, b2 = eb, _parse_unit(pre, eb, n, gi).end
+            else:
+                fo = _next_ne(pre, tail + 1, n)
+                if fo is None or _indent(pre[fo]) != gi:
+                    continue
+                c = _code(pre[fo])
+                if c.startswith("}") or _DELTA_ASSIGN_RE.match(c):
+                    continue
+                b1 = fo
+                b2 = _parse_unit(pre, fo, n, gi).end
+                while True:
+                    nx = _next_ne(pre, b2 + 1, n)
+                    if nx is None or _indent(pre[nx]) != gi:
+                        break
+                    c = _code(pre[nx])
+                    if _DELTA_ASSIGN_RE.match(c) or c.startswith(("}", "else")):
+                        break
+                    b2 = _parse_unit(pre, nx, n, gi).end
+        b1, b2 = _trim(pre, b1, b2)
+        if b1 is None:
+            continue
+        out.append((val, g, b1, b2))
+    return out
+
+
+def _delta_groups(pre):
+    """The arms of every scattered ``switch`` in ``pre``.
+
+    Returns ``(first_guard, label_indent, last_line, last_line, arms)`` entries
+    in the shape ``_case_groups`` uses, each arm being
+    ``(value, guard_line, body_first, body_last)``.  ``label_indent`` is the
+    indent of the ladder's first step: the arms hang off the text the ladder
+    occupies, not off a ``switch`` brace, so ``last_line`` stands for the close
+    both bounds are compared against.
+    """
+    out = []
+    for seq in _delta_chains(pre):
+        arms = _delta_arms(pre, seq)
+        if len(arms) < 2:
+            continue
+        out.append((arms[0][1], seq[0][0]["ind"], arms[-1][3], arms[-1][3],
+                    arms))
+    return out
+
+
+def _lit_value(txt):
+    """The integer an equality guard compares against, or None.
+
+    The literal arrives with whatever the decompiler printed (``181``,
+    ``0x1F``, ``138u``, ``-3``); the sign and the suffix are peeled off by
+    hand because ``int()`` accepts neither a ``u``/``l`` tail nor a leading
+    ``-`` on its own when the base is explicit.
+    """
+    neg = txt.startswith("-")
+    if neg:
+        txt = txt[1:]
+    while txt and txt[-1] in "uUlL":
+        txt = txt[:-1]
+    try:
+        val = int(txt, 0)
+    except ValueError:
+        return None
+    return -val if neg else val
+
+
+def _lit_groups(pre):
+    """The arms of every individually-tested dispatch in ``pre``.
+
+    A scattered ``switch`` whose values the compiler did not lay out as a
+    subtraction ladder leaves one equality test per case value, all on the
+    same expression.  Guards are grouped by that expression and walked in
+    source order, each guard owning the branch it opens; a guard that sits
+    inside an arm already claimed (a nested test on the same value) is
+    skipped.
+
+    Returns entries in the shape ``_delta_groups`` uses: ``(key, first_guard,
+    label_indent, last_tail, arms)`` with each arm being ``(value, guard,
+    first, last)``.  A group needs at least two arms on at least two distinct
+    values, one of them non-zero: a lone comparison is not a dispatch, and a
+    run of ``== 0`` tests is a boolean sequence rather than a switch.
+    """
+    n = len(pre)
+    skip = set()
+    for st in _delta_steps(pre):
+        skip.add(st["var"])
+    for k in range(n):
+        m = _DELTA_ASSIGN_RE.match(_code(pre[k]))
+        if m:
+            skip.add(m.group(1))
+    buckets = {}
+    for k in range(n):
+        m = _LIT_COND_RE.match(_code(pre[k]))
+        if m is None or m.group(2) != "==":
+            continue
+        key = " ".join(m.group(1).split())
+        if key in skip:
+            continue
+        # A compound expression is not a key: the arms of one dispatch all
+        # test the very same value, and ``x == 1 && y`` belongs to a boolean.
+        if any(tok in key for tok in _LIT_KEY_TOKENS):
+            continue
+        val = _lit_value(m.group(3))
+        if val is None:
+            continue
+        buckets.setdefault(key, []).append((k, val))
+    out = []
+    for key, guards in sorted(buckets.items(), key=lambda kv: kv[1][0][0]):
+        arms = []
+        tail = -1
+        for (g, val) in guards:
+            if g <= tail:
+                continue
+            br = _guard_branch(pre, g)
+            if br is None:
+                continue
+            b1, b2 = _trim(pre, br[0], br[1])
+            if b1 is None or b2 is None:
+                continue
+            arms.append((val, g, b1, b2))
+            tail = br[4]
+        if len(arms) < 2:
+            continue
+        values = set(a[0] for a in arms)
+        if len(values) < 2 or len(values - {0}) < 2:
+            continue
+        out.append((arms[0][1], _indent(pre[arms[0][1]]),
+                    arms[-1][3], arms[-1][3], arms))
+    return out
+
+
+def _case_groups(pre):
+    """The ``case`` arms of every ``switch`` in ``pre``.
+
+    Returns ``(switch_line, label_indent, brace, close, arms)`` entries, each
+    arm being ``(first_label, last_label, body_first, body_last)``.  An arm
+    runs from the line after its label run to the line before the next label
+    at the same indent, blank lines trimmed; consecutive labels with nothing
+    between them share one arm.  Hex-Rays keeps a ``case`` label at the
+    ``switch`` body indent, so the arm body sits two columns deeper than the
+    label: the arm's indent is taken from the label indent, never from its
+    first line, which may be a label the decompiler left at column zero.
+    """
+    n = len(pre)
+    out = []
+    for k in range(n):
+        if _keyword(_code(pre[k])) != "switch":
+            continue
+        si = _indent(pre[k])
+        head_end = _stmt_end(pre, k, n)
+        brace = _next_ne(pre, head_end + 1, n)
+        if brace is None or _indent(pre[brace]) != si:
+            continue
+        if not pre[brace].strip().startswith("{"):
+            continue
+        close = _find_close(pre, brace, n, si)
+        if close is None:
+            continue
+        labels = []
+        for j in range(brace + 1, close):
+            code = _code(pre[j])
+            if code and _SWITCH_LABEL_RE.match(code):
+                labels.append((j, _indent(pre[j])))
+        if not labels:
+            continue
+        li = min(ind for (_j, ind) in labels)
+        labels = [j for (j, ind) in labels if ind == li]
+        runs = []
+        for j in labels:
+            if runs and _next_ne(pre, runs[-1][-1] + 1, j) is None:
+                runs[-1].append(j)
+            else:
+                runs.append([j])
+        arms = []
+        for q, run in enumerate(runs):
+            stop = runs[q + 1][0] if q + 1 < len(runs) else close
+            bf = _next_ne(pre, run[-1] + 1, stop)
+            if bf is None:
+                continue
+            bl = stop - 1
+            while bl > bf and not pre[bl].strip():
+                bl -= 1
+            arms.append((run[0], run[-1], bf, bl))
+        out.append((k, li, brace, close, arms))
+    return out
+
+
 class _Index(object):
     """Per-body facts about the locals, computed once per split attempt."""
 
     def __init__(self, pre, decl_items, arg_items, body_first, body_last,
-                 all_loops, all_switches, unreadable=()):
+                 all_loops, all_switches, unreadable=(), case_groups=(),
+                 ladder_groups=(), lit_lines=()):
         self.decls = decl_items
         self.args = arg_items
         self.all_loops = all_loops
         self.all_switches = all_switches
+        self.case_groups = case_groups
+        # The ``switch`` line of every group that came from ``_delta_groups``
+        # instead of printed ``case`` labels.  Such a group has no label column
+        # and its arms each sit at their own indent.
+        self.ladder_groups = set(ladder_groups)
+        # The first equality guard of every ``_lit_groups`` group: like a
+        # ladder, such a group has no label column and each arm sits at the
+        # indent of its own body, so both are "arm-owned indents".
+        self.lit_lines = set(lit_lines)
+        self.arm_owned = self.ladder_groups | self.lit_lines
+        self.arm = None           # (arm indent, first, last) of the arm body
+        self.arm_loops = ()       # loops and switches inside that arm
+        self.arm_switches = ()
         self.unreadable = set(unreadable)
         self.words = {}           # name -> list of (line, token kind)
         self.uses = {}            # name -> sorted list of line indices
@@ -1056,7 +1484,7 @@ class _Index(object):
         self.cond_returns = []      # a ``return`` that is not a whole stmt
         self.goto_at = {}           # line -> the label its ``goto`` names
         self.bad_goto = []          # a goto form the pass cannot rewrite
-        self.bad_ret = []           # a ``return`` of a non-literal expression
+        self.bad_ret = []           # a ``return`` of a compound expression
         self.ret_at = {}            # line -> the expression ``return`` yields
         self.break_lines = []       # a line starting ``break`` / ``continue``
         self.case_lines = []        # a line carrying ``case`` / ``default``
@@ -1095,7 +1523,13 @@ class _Index(object):
                 m = _RETURN_RE.match(code)
                 if m:
                     expr = m.group(1).strip()
-                    if expr and not _LITERAL_RE.match(expr):
+                    # A literal or a bare identifier is handed back to the
+                    # caller as a status the caller turns into the same
+                    # ``return <expr>;``.  A compound expression is left in
+                    # place: the caller may no longer carry the names it
+                    # needs, and the run then stays in the caller.
+                    if expr and not _LITERAL_RE.match(expr) \
+                            and not _IDENT_RE.fullmatch(expr):
                         self.bad_ret.append(k)
                     else:
                         self.ret_at[k] = expr
@@ -1248,7 +1682,9 @@ def _build(pre, units, s, e, stmts, is_top, n_units, index, func_ret):
     if has_case:
         for k in index.lines_in(index.case_lines, first, last):
             ok = False
-            for (s1, s2) in index.all_switches:
+            switches = (index.arm_switches if index.arm is not None
+                        else index.all_switches)
+            for (s1, s2) in switches:
                 if first <= s1 and s2 <= last and s1 <= k <= s2:
                     ok = True
                     break
@@ -1261,13 +1697,27 @@ def _build(pre, units, s, e, stmts, is_top, n_units, index, func_ret):
         return None
 
     # A ``break``/``continue`` needs a loop or switch the run carries whole.
+    # Inside a ``case`` arm run the switch's own ``break;`` is the arm's
+    # exit: the switch stays in the caller, so the break becomes a status the
+    # caller turns back into that ``break``.  A ``case`` arm sits two columns
+    # under its label; an arm of a scattered ladder sits at its own indent and
+    # is bounded by the span the ladder occupies, since it has no brace.
+    arm_breaks = []
     if has_break:
+        loops = index.arm_loops if index.arm is not None else index.all_loops
         for k in index.lines_in(index.break_lines, first, last):
             ok = False
-            for (l1, l2) in index.all_loops:
+            for (l1, l2) in loops:
                 if first <= l1 and l2 <= last and l1 <= k <= l2:
                     ok = True
                     break
+            if not ok and index.arm is not None:
+                aind, a_lo, a_hi = index.arm
+                if _BREAK_STMT_RE.match(_code(pre[k])) \
+                        and _indent(pre[k]) == aind \
+                        and a_lo <= k <= a_hi:
+                    ok = True
+                    arm_breaks.append(k)
             if not ok:
                 return None
     is_last_run = bool(is_top and e == n_units - 1)
@@ -1276,7 +1726,7 @@ def _build(pre, units, s, e, stmts, is_top, n_units, index, func_ret):
     ret_type = "void"
     actions = []
 
-    if has_goto or rets:
+    if has_goto or rets or arm_breaks:
         uniform_direct = (
             bool(rets) and is_last_run and not has_goto
             and len(set(rets)) == 1 and rets[0] and func_ret
@@ -1286,15 +1736,17 @@ def _build(pre, units, s, e, stmts, is_top, n_units, index, func_ret):
             call_ret = True
         else:
             # The pass has already settled, per line, which lines carry a
-            # rewriteable ``goto`` or a literal ``return`` and which carry a
-            # form it cannot express, so the run only has to look at those
-            # lines instead of re-reading every line of the range.
+            # rewriteable ``goto`` or a ``return`` of a literal or a bare
+            # identifier, and which carry a form it cannot express, so the run
+            # only has to look at those lines instead of re-reading every line
+            # of the range.
             if index.any_in(index.bad_goto, first, last) or \
                     index.any_in(index.bad_ret, first, last):
                 return None
             local_labels = set(
                 index.label_at[k]
                 for k in index.lines_in(index.label_lines, first, last))
+            acts_at = {}
             for k in index.action_lines(first, last):
                 label = index.goto_at.get(k)
                 if label is not None:
@@ -1305,6 +1757,12 @@ def _build(pre, units, s, e, stmts, is_top, n_units, index, func_ret):
                     act = ("goto", label)
                 else:
                     act = ("return", index.ret_at[k])
+                acts_at[k] = act
+            for k in arm_breaks:
+                if k not in acts_at:
+                    acts_at[k] = ("break", None)
+            for k in sorted(acts_at):
+                act = acts_at[k]
                 if act not in actions:
                     actions.append(act)
             if actions:
@@ -1372,6 +1830,13 @@ def _build(pre, units, s, e, stmts, is_top, n_units, index, func_ret):
     c.indent = _indent(pre[first])
     c.params, c.args, c.moved = params, args, moved
     c.status, c.ret_type, c.call_ret = status, ret_type, call_ret
+    # A status helper reports 0 for "carry on after the run".  When the run is
+    # the last unit of the caller's body there is nothing after it, so that
+    # outcome leaves the caller through its closing brace and a non-void caller
+    # would fall off the end of the function.  The tail the caller needs is
+    # settled here, where the caller's own return type is known.
+    if status and is_last_run and func_ret and func_ret != "void":
+        c.body_tail = "return 0;"
     c.actions = actions
     c.tier = 0 if len(params) <= SOFT_PARAMS else (
         1 if len(params) <= SOFT_PARAMS * 2 else 2)
@@ -1538,6 +2003,8 @@ def _summary(pre, first, last, cand):
         for n, (kind, what) in enumerate(cand.actions, 1):
             if kind == "goto":
                 parts.append("%d = goto %s" % (n, what))
+            elif kind == "break":
+                parts.append("%d = break" % n)
             elif what:
                 parts.append("%d = return %s" % (n, what))
             else:
@@ -1559,6 +2026,97 @@ def _summary(pre, first, last, cand):
         out.append("%d statements" % _stmt_lines(pre, first, last))
     return out
 
+
+def _arm_candidates(pre, index, func_ret):
+    """One candidate per arm of every ``switch`` in the body.
+
+    A switch arm is a run the caller cannot otherwise cut: every arm of a
+    printed switch starts at a ``case`` label, and a label run is what the
+    ordinary search refuses to split across.  The switch itself stays in the
+    caller, so the arm leaves by a status the caller turns back into the same
+    ``break``/``goto``/``return``.
+
+    An arm is admitted only when its whole body parses as one block of its own,
+    it is neither empty nor too large, and no ``goto`` inside it targets a
+    label defined in a *sibling* arm: two arms a jump apart are one control
+    flow, and cutting one out would leave that jump crossing a case boundary.
+
+    A scattered switch has no ``case`` labels at all: its arms come from
+    ``_delta_groups`` as ``(value, guard, first, last)``, each sitting at the
+    indent of its own first line, and the labels a ``goto`` must not cross are
+    those defined anywhere in the span the ladder occupies.
+    """
+    cands = []
+    depths = None
+    counts = None
+    for (sw, li, brace, close, arms) in index.case_groups:
+        if not (index.body_first <= sw < index.body_last):
+            continue
+        ladder = sw in index.arm_owned
+        for (lf, ll, b1, b2) in arms:
+            indent = _indent(pre[b1]) if ladder else li + 2
+            ab = []
+            _collect_blocks(pre, b1, b2 + 1, indent, ab)
+            if not ab:
+                continue
+            units = ab[0][0]
+            if not units or units[0].head != b1 or units[-1].end != b2:
+                continue
+            stmts = _stmt_lines(pre, b1, b2)
+            if stmts < MIN_EXTRACT_STMTS or stmts > MAX_EXTRACT_STMTS:
+                continue
+            # A jump must not cross the arm's boundary in either direction.  A
+            # ``goto`` inside the arm that lands on a label the switch (or the
+            # ladder) defines outside it would escape the helper, and a ``goto``
+            # outside the arm that lands on a label the arm itself defines would
+            # be left pointing at a label that moved into the helper.  A jump
+            # wholly inside the arm, or wholly outside it, is unaffected.
+            lo, hi = (sw, close) if ladder else (brace, close)
+            escape = False
+            for name, defs in index.label_defs.items():
+                inside = [d for d in defs if b1 <= d <= b2]
+                outside = [d for d in defs
+                           if lo <= d <= hi and not (b1 <= d <= b2)]
+                refs = index.label_refs.get(name, ())
+                in_refs = [k for k in refs if b1 <= k <= b2]
+                out_refs = [k for k in refs if not (b1 <= k <= b2)]
+                if (in_refs and outside) or (inside and out_refs):
+                    escape = True
+                    break
+            if escape:
+                continue
+            loops = []
+            switches = []
+            for us, _ind in ab:
+                for u in us:
+                    if u.is_loop_or_switch():
+                        loops.append((u.head, u.end))
+                    if u.kind == "switch":
+                        switches.append((u.head, u.end))
+            index.arm = (indent, b1, b2)
+            index.arm_loops = loops
+            index.arm_switches = switches
+            try:
+                c = _build(pre, units, 0, len(units) - 1, stmts, False,
+                           len(units), index, func_ret)
+            finally:
+                index.arm = None
+                index.arm_loops = ()
+                index.arm_switches = ()
+            if c is None:
+                continue
+            # The arm's own indent is the column its body sits at; a ``case``
+            # arm sits two columns under its label, a ladder arm at whatever
+            # column the branch the guard opens was printed at.
+            c.indent = c.arm_indent = indent
+            if depths is None:
+                depths = _brace_depths(pre)
+                counts = _stmt_index(pre)
+            if not _calm(pre, c, depths, counts):
+                continue
+            cands.append(c)
+    cands.sort(key=lambda c: (c.tier, -c.stmts, c.first))
+    return cands
 
 def _helper_lines(hname, origin, origin_ea, ret_type, params, locals_text,
                   body, summary):
@@ -1583,7 +2141,7 @@ def _action_code(cand, kind, what):
     return None
 
 
-def _rewrite_exits(cand, body_lines):
+def _rewrite_exits(cand, body_lines, step=None):
     """Replace goto/return lines of a status-mode helper by status returns.
 
     A ``goto`` to a label the helper itself carries is left alone: only a jump
@@ -1615,6 +2173,12 @@ def _rewrite_exits(cand, body_lines):
             if n is not None:
                 out.append("%sreturn %d;" % (pad, n))
                 continue
+        if step is not None and _BREAK_STMT_RE.match(code) \
+                and _indent(line) == step:
+            n = _action_code(cand, "break", None)
+            if n is not None:
+                out.append("%sreturn %d;" % (pad, n))
+                continue
         out.append(line)
     return out
 
@@ -1628,15 +2192,34 @@ def _call_lines(cand, hname, origin):
     if not cand.status:
         return [note, pad + "%s(%s);" % (hname, args)]
     svar = "st_" + hname.rsplit("_", 1)[-1]
-    lines = [note, pad + "int %s = %s(%s);" % (svar, hname, args)]
+    lines = [pad + "int %s = %s(%s);" % (svar, hname, args)]
     for n, (kind, what) in enumerate(cand.actions, 1):
         if kind == "goto":
             lines.append(pad + "if ( %s == %d ) goto %s;" % (svar, n, what))
+        elif kind == "break":
+            lines.append(pad + "if ( %s == %d ) break;" % (svar, n))
         elif what:
             lines.append(pad + "if ( %s == %d ) return %s;" % (svar, n, what))
         else:
             lines.append(pad + "if ( %s == %d ) return;" % (svar, n))
-    return lines
+    # A status of 0 means "carry on after the run".  When the run ended the
+    # caller's body there is nothing after it, so that outcome leaves the
+    # function through its closing brace.  The caller's own tail return is
+    # emitted so a non-void function still returns on every control path.
+    if cand.body_tail:
+        lines.append(pad + cand.body_tail)
+    if cand.arm_indent is None:
+        return [note] + lines
+    # A ``case`` arm leaves its replacement sitting in the flat scope of the
+    # ``switch`` body, directly under its label.  An initialised declaration
+    # there is one the next ``case`` label jumps past, which C++ refuses
+    # ("cannot jump from switch statement to this case label").  The arm's
+    # lines therefore become a compound statement of their own: the ``case``
+    # label and the dispatch test stay visible to the switch, while ``st_N``
+    # is declared in a block no label can jump into.  The banner goes before
+    # the brace so every brace stays balanced inside one helper region.
+    inner = " " * (cand.indent + 2)
+    return [note, pad + "{"] + [inner + s[len(pad):] for s in lines] + [pad + "}"]
 
 
 # --- emitted-code verification -----------------------------------------------
@@ -1732,6 +2315,66 @@ def _emitted_leaks(helper_lines, leaked):
     return tuple(sorted(bad))
 
 
+def _emitted_orphan_uses(host_lines, moved_names):
+    """Names in ``moved_names`` the emitted host still uses, if any.
+
+    The declarations of the moved locals are blanked out of the host, so the
+    host body must no longer spell those names: only the host is scanned, the
+    helpers appended below it have bodies of their own.  The candidate's use
+    ranges are already supposed to guarantee this; the check is the independent
+    confirmation of that guarantee on the text actually emitted.  A name the
+    host still declares anywhere in its own body is not an orphan, and neither
+    is a member that merely shares the name.
+    """
+    if not moved_names:
+        return ()
+    open_idx, close_idx = _find_body(host_lines)
+    if open_idx < 0:
+        return ()
+    # Pass 1: the names the host body still declares itself.  A declaration is
+    # recognised by the same two parsers the declaration-block scan uses.
+    declared = set()
+    for k in range(open_idx + 1, close_idx):
+        code = _code(host_lines[k])
+        if not code:
+            continue
+        decl = _parse_decl_line(code)
+        if decl is not None:
+            declared.add(decl[1])
+        name = _opaque_decl_name(code)
+        if name:
+            declared.add(name)
+    # Pass 2: every remaining mention of a moved name is a use with no owner.
+    bad = set()
+    for k in range(open_idx + 1, close_idx):
+        code = _code(host_lines[k])
+        if not code:
+            continue
+        decl = _parse_decl_line(code)
+        if decl is not None:
+            continue                  # the declaration line itself
+        if _opaque_decl_name(code):
+            continue
+        for m in _IDENT_RE.finditer(code):
+            w = m.group(0)
+            if w not in moved_names or w in declared or w in _NOT_A_USE:
+                continue
+            before = code[:m.start()].rstrip()
+            if before.endswith(".") or before.endswith("->"):
+                continue          # a member that happens to share the name
+            bad.add(w)
+    return tuple(sorted(bad))
+
+
+# Identifiers that may sit right before a ``(`` without being a use of the
+# local: casts, ``sizeof`` and the usual statement keywords.
+_NOT_A_USE = frozenset((
+    "alignof", "case", "catch", "const_cast", "decltype", "delete", "dynamic_cast",
+    "else", "for", "if", "new", "noexcept", "return", "sizeof", "static_cast",
+    "switch", "throw", "typeid", "while",
+))
+
+
 def _build_helper(cand, pre, step, fname, origin, func, decl_items, out):
     """The helper text and the call that replaces the run, or None.
 
@@ -1740,6 +2383,8 @@ def _build_helper(cand, pre, step, fname, origin, func, decl_items, out):
     untouched.
     """
     body = []
+    depths = []           # helper-column indent of each body line, None if blank
+    label_at = []         # body indices of labels printed at column 0
     for k in range(cand.first, cand.last + 1):
         line = pre[k]
         if cand.renames:
@@ -1749,12 +2394,29 @@ def _build_helper(cand, pre, step, fname, origin, func, decl_items, out):
         cut = min(cand.indent, _indent(line))
         if not line.strip():
             body.append("")
+            depths.append(None)
             continue
         text = " " * step + line[cut:]
         src = getattr(line, "src", None)
         body.append(_Line(text, src) if src is not None else text)
+        depths.append(_indent(text))
+        # Hex-Rays prints a label at column 0, so its own indent says nothing
+        # about the block it labels and ``cut`` above leaves it at ``step``.
+        if _indent(line) < cand.indent and _LABEL_RE.match(_code(line)) \
+                and not _SWITCH_LABEL_RE.match(_code(line)):
+            label_at.append(len(body) - 1)
+    # Such a label is lined up with the first statement that follows it, so it
+    # sits at the depth of the block it opens instead of above it.
+    for bi in label_at:
+        nxt = next((d for d in depths[bi + 1:] if d is not None), None)
+        if nxt is None or nxt == depths[bi]:
+            continue
+        src = getattr(body[bi], "src", None)
+        text = " " * nxt + str(body[bi]).lstrip()
+        body[bi] = _Line(text, src) if src is not None else text
+        depths[bi] = nxt
     if cand.status:
-        body = _rewrite_exits(cand, body)
+        body = _rewrite_exits(cand, body, step)
 
         tail = ""
         for line in reversed(body):
@@ -1823,6 +2485,11 @@ def _emitted_degenerate(helper):
     A run whose extracted text works out to nothing but the declarations it
     moved and a bare status return gains a function without making the host
     any simpler, so such a helper is not worth emitting.
+
+    A declaration whose name sits inside the declarator (``T *__shifted(T,2)
+    name;``, ``int (__stdcall *name)(int);``) counts as a declaration here too,
+    so a helper carrying only such lines cannot pass for work merely because
+    :data:`_PLAIN_DECL_RE` does not spell that form.
     """
     started = False
     for line in helper:
@@ -1836,9 +2503,11 @@ def _emitted_degenerate(helper):
             break
         if not started:
             continue                  # the header and the leading comments
-        if _PLAIN_DECL_RE.match(code) or _TRIVIAL_RET_RE.match(code):
+        if (_PLAIN_DECL_RE.match(code) or _TRIVIAL_RET_RE.match(code)
+                or _opaque_decl_name(code)):
             continue
         return False
+    return True
     return True
 
 
@@ -1927,11 +2596,55 @@ def _split_once(func, out, pre):
                 all_loops.append((u.head, u.end))
             if u.kind == "switch":
                 all_switches.append((u.head, u.end))
+    # The ``case`` arms of every switch are taken from the switch text itself
+    # rather than from the block walk: an arm body is not aligned with the
+    # switch body indent, and a nested switch need not surface as a unit of its
+    # own block.  The walk still owns ``all_loops``, which the ``break`` gate
+    # reads; the switches found here are unioned in so the ``case`` gate sees
+    # the same set of complete switches.
+    case_groups = _case_groups(pre)
+    for (sw, _li, brace, close, _arms) in case_groups:
+        if (sw, close) not in all_switches:
+            all_switches.append((sw, close))
+    # A scattered ``switch`` leaves no ``case`` label to key on: the compiler
+    # emitted one subtraction per case value and tested each difference for
+    # zero.  Those arms are grouped by ``_delta_groups`` and offered on the same
+    # footing as the printed ones, tagged so ``_arm_candidates`` knows they
+    # carry their own indents and that no single brace bounds them.
+    delta_groups = _delta_groups(pre)
+    ladder_groups = []
+    for grp in delta_groups:
+        sw, _li, _a, grp_close, _arms = grp
+        if (sw, grp_close) not in all_switches:
+            all_switches.append((sw, grp_close))
+        case_groups = tuple(case_groups) + (grp,)
+        ladder_groups.append(sw)
+    # A random ``switch`` the compiler did not lay out as a subtraction
+    # ladder leaves one equality test per case value on the same expression;
+    # ``_lit_groups`` collects those arms.  They are offered on the same
+    # footing and tagged the same way: no brace bounds them, each arm sits at
+    # the indent of its own body.
+    lit_groups = _lit_groups(pre)
+    lit_lines = []
+    for grp in lit_groups:
+        sw, _li, _a, grp_close, _arms = grp
+        if (sw, grp_close) not in all_switches:
+            all_switches.append((sw, grp_close))
+        case_groups = tuple(case_groups) + (grp,)
+        lit_lines.append(sw)
     index = _Index(pre, decl_items, arg_items, body_first, body_last,
-                   all_loops, all_switches, unreadable)
+                   all_loops, all_switches, unreadable, case_groups,
+                   ladder_groups, lit_lines)
 
     cands = _candidates(pre, blocks, top_units, index, decl_items, arg_items,
                         func_ret)
+    # A whole-run candidate is preferred, but the search can keep proposing
+    # runs that the emitted-text checks then reject, so the ``case`` arms are
+    # offered behind them rather than only as a fallback: the pass takes the
+    # first candidate that emits, and an arm is considered once no whole run
+    # does.  The switch itself stays in the caller.
+    if index.case_groups:
+        cands = list(cands) + _arm_candidates(pre, index, func_ret)
     if not cands:
         return None
 
@@ -1990,6 +2703,14 @@ def _split_once(func, out, pre):
             at = _header_first_line(pre, open_idx)
             host[at:at] = [proto, ""]
         host.extend(helper)
+
+        # The reverse of the leak check above: a local moved into the helper is
+        # blanked out of the host, so the host must not go on naming it.  A use
+        # the candidate's own range analysis missed would leave the master with
+        # a bare identifier and the whole function uncompilable, so the emitted
+        # host text is checked for it before anything is written.
+        if _emitted_orphan_uses([x for x in host if x is not None], moved_names):
+            continue
         if not _emitted_balanced([x for x in host if x is not None]):
             continue
 
@@ -2001,11 +2722,15 @@ def _split_once(func, out, pre):
 
 # --- goto inlining ------------------------------------------------------------
 
-_TAIL_BAD_WORD_RE = re.compile(r"\b(goto|break|continue|case|default|else)\b")
 _TAIL_BANNER_RE = re.compile(r"^//\s*(\S+): split out of ")
 _TAIL_RETURN_STMT_RE = re.compile(r"^return\b.*;$")
 _TAIL_GOTO_REF_RE = re.compile(r"\bgoto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
 _TAIL_CTRL_HEAD_RE = re.compile(r"^(?:if|while|for|switch)\b.*\)\s*$|^else\b")
+# Words that never belong to a copied tail: a ``case``/``default``/``else``
+# line is anchored to the construct it was printed in, and ``continue`` binds
+# to the loop the jump lands in.  ``break`` is allowed only as the terminator
+# and ``goto`` as an ordinary statement, both checked in ``_tail_accepted``.
+_TAIL_END_WORD_RE = re.compile(r"\b(case|default|continue)\b")
 _TAIL_DECL_RE = re.compile(
     r"^(?:const\s+|static\s+|volatile\s+|unsigned\s+|signed\s+|struct\s+|"
     r"union\s+|enum\s+|class\s+)*[A-Za-z_]\w*\s*\**\s*([A-Za-z_]\w*)"
@@ -2055,23 +2780,37 @@ def _tail_comment(line):
 
 
 def _tail_accepted(lines, first, last):
-    """Labels in ``[first, last)`` whose tail is a straight run to a return.
+    """Labels in ``[first, last)`` whose tail is a straight run to an exit.
 
     The tail is the run of lines after the label, at the label's own brace
-    depth, that stays at the label's indentation and ends with a ``return``.
+    depth, that stays at the label's indentation and ends with one of the
+    statements that leave the construct the label sits in: a ``return``, the
+    ``break`` of a switch arm, or a single ``goto`` to a label defined
+    elsewhere.  A nested label, a ``case``/``default``/``else`` word or a
+    ``continue`` stops the walk: such a line belongs to the construct it was
+    printed in, not to the jump site a copy would be pasted at.
+
+    Hex-Rays prints a label that sits inside a statement at column 0, so for
+    such a label the first line under it cannot be taken as the run's indent:
+    the run is re-baselined as the lines at the label's depth step back, which
+    is what lets the ``goto`` at 0x430498 (``case 10``) to ``LABEL_88`` in the
+    ``case 9`` arm be folded into a copy of that arm's free-and-return tail.
     """
     dep = _tail_depths(lines[first:last])
+    loops = None
     res = []
     for li in range(last - first):
         c = _code(lines[first + li])
         if not _LABEL_RE.match(c):
             continue
         name = c[:-1].strip()
+        if name in _TAIL_KEYWORDS:
+            continue                   # a switch label, not a jump target
         d0 = dep[li]
         i0 = None
         tail = []
         j = li + 1
-        ok = False
+        kind = None
         while j < last - first:
             if len(tail) >= TAIL_MAX:
                 break
@@ -2081,28 +2820,106 @@ def _tail_accepted(lines, first, last):
                     tail.append(first + j)   # copied with the tail
                 j += 1
                 continue
-            if _LABEL_RE.match(cj) or _TAIL_BAD_WORD_RE.search(cj) \
+            if _LABEL_RE.match(cj) or _TAIL_END_WORD_RE.search(cj) \
                     or dep[j] < d0:
                 break
+            if re.match(r"^else\b", cj) and not any(
+                    _code(lines[k]).startswith("if") for k in tail):
+                break                  # an ``else`` with no ``if`` in the tail
             if cj.startswith("}") and dep[j] == d0:
                 break
             ij = _indent(str(lines[first + j]))
             if i0 is None:
                 i0 = ij
             elif dep[j] == d0 and ij < i0:
+                # Hex-Rays prints a label that sits inside a statement at
+                # column 0, so that label's own indent says nothing about the
+                # run under it: re-baseline on the first deeper statement and
+                # keep re-baselining while the run at the label's depth keeps
+                # stepping back, as ``SysFreeString(v75);`` followed by the
+                # ``return ret;`` the goto was aiming at both do.
+                if _indent(str(lines[first + li])) == 0:
+                    i0 = ij
+                else:
+                    break
+            if dep[j] == d0 and ij == i0:
+                # The terminator is the last statement of the tail and it
+                # leaves the label's construct, so the copy ends the same way.
+                if _TAIL_RETURN_STMT_RE.match(cj):
+                    tail.append(first + j)
+                    kind = "return"
+                    break
+                if _BREAK_STMT_RE.match(cj):
+                    tail.append(first + j)
+                    kind = "break"
+                    break
+                mg = _GOTO_STMT_RE.match(cj)
+                if mg and mg.group(1) != name:
+                    tail.append(first + j)
+                    kind = "goto"
+                    break
+            elif re.search(r"\bbreak\b", cj):
+                # A ``break`` nested in a block belongs to the loop or switch
+                # around that block; pasting the tail elsewhere would rebind
+                # it, so such a run is not straight.
                 break
             tail.append(first + j)
-            if dep[j] == d0 and _TAIL_RETURN_STMT_RE.match(cj) and ij == i0:
-                ok = True
-                break
             j += 1
-        if not ok or not tail:
+        if kind is None or not tail:
             continue
-        if any(re.search(r"\bgoto\b", _code(lines[k])) for k in tail):
-            continue
+        if kind == "break":
+            # A ``break`` at the label's own depth belongs to the switch arm
+            # only when no loop body of that depth encloses it: a loop header
+            # one level up means the break leaves the loop, and pasting it at
+            # another jump site would rebind it to whatever loop is there.
+            if loops is None:
+                loops = _loop_spans(lines[first:last])
+            kk = tail[-1] - first
+            if any(a <= kk <= b and dep[a] == d0 - 1 for (a, b) in loops):
+                continue
+        if name in _tail_goto_targets(lines, tail):
+            continue                   # jumps back into its own copy
         res.append(dict(name=name, li=first + li, tail=tail, d0=d0, i0=i0,
-                        first=first, last=last))
+                        kind=kind, first=first, last=last))
     return res
+
+
+def _tail_goto_targets(lines, tail):
+    """Names of the labels the ``goto``s of ``tail`` jump to."""
+    out = set()
+    for k in tail:
+        for m in _TAIL_GOTO_REF_RE.finditer(_code(lines[k])):
+            out.add(m.group(1))
+    return out
+
+
+def _loop_spans(lines):
+    """``(header, last)`` of every loop of ``lines``.
+
+    A braced body ends at its closing brace, an unbraced one at the end of
+    its single statement.  Used to tell a switch arm's ``break`` from one
+    that belongs to a loop: pasting the latter at another site would rebind
+    it to that site's loop.
+    """
+    pre = [str(l) for l in lines]
+    n = len(pre)
+    out = []
+    for k in range(n):
+        c = _code(lines[k])
+        if not re.match(r"^(for|while|do)\b", c) or c.endswith(";"):
+            continue
+        si = _indent(pre[k])
+        head_end = _stmt_end(pre, k, n)
+        op = _next_ne(pre, head_end + 1, n)
+        if op is None:
+            continue
+        if _indent(pre[op]) == si and pre[op].strip().startswith("{"):
+            cl = _find_close(pre, op, n, si)
+            if cl is not None:
+                out.append((k, cl))
+        else:
+            out.append((k, _stmt_end(pre, op, n)))
+    return out
 
 
 def _tail_block_span(lines, li, d0, a, b):
@@ -2163,6 +2980,57 @@ def _tail_top_statements(lines, idxs):
     return n
 
 
+def _tail_rel_indents(codes, obs):
+    """Relative indent of each copied tail line, from the openers in the copy.
+
+    Hex-Rays prints a label that sits inside a statement at column 0, so the
+    lines copied by ``_inline_gotos`` are re-based through ``x["i0"]``, the
+    smallest indent in the run.  A line one step deeper than the tail's head
+    (``SysFreeString`` under ``LABEL_88``) then keeps a step no opener of the
+    copy accounts for.  Walk the copy with a frame stack instead: a ``{`` opens
+    a block at its own emitted column, a control head that is not followed by
+    ``{`` opens a single-statement frame, ``else`` closes that frame, ``}``
+    returns to its frame's column, and lines inside unbalanced parentheses keep
+    their observed offset.  ``obs`` is each line's observed indent relative to
+    the tail's head.
+    """
+    n = len(codes)
+    out = [0] * n
+    cur = 0
+    frames = []
+    i = 0
+    while i < n:
+        c = codes[i]
+        if c.startswith("}"):
+            if frames:
+                cur = frames.pop()[1]
+            out[i] = cur
+            cur = (frames[-1][1] + 2) if frames else 0
+            i += 1
+            continue
+        if c.startswith("else") and frames and frames[-1][0] == "single":
+            cur = frames.pop()[1]
+        out[i] = cur
+        bal = _balance_delta(c)
+        j = i
+        while bal > 0 and j + 1 < n:
+            j += 1
+            out[j] = out[i] + max(obs[j] - obs[i], 0)
+            bal += _balance_delta(codes[j])
+        last = codes[j]
+        if last.endswith("{"):
+            frames.append(("block", out[j]))
+            cur = out[j] + 2
+        elif _TAIL_CTRL_HEAD_RE.match(last) and not last.endswith(";"):
+            if (codes[j + 1] if j + 1 < n else "") != "{":
+                frames.append(("single", out[j]))
+                cur = out[j] + 2
+        elif frames and frames[-1][0] == "single":
+            cur = frames.pop()[1]
+        i = j + 1
+    return out
+
+
 def _inline_gotos(lines):
     """Replace ``goto L;`` by the tail it skips to, where that tail can be copied.
 
@@ -2199,6 +3067,13 @@ def _inline_gotos(lines):
                 continue               # a jump past the declaration it needs
             if any(not (h < i < end) for n in need for i in refs):
                 continue               # a jump from outside that block
+            # A label reached by many jumps (an error epilogue such as
+            # ``done:``, which every failing arm jumps to) is left alone:
+            # copying its tail at every jump would multiply the same code
+            # as many times as the label has references.  The label and its
+            # ``goto``s stay, which is still correct C++.
+            if len(refs) > _INLINE_MAX_REFS:
+                continue
             chosen[name] = (a, b, x)
     if not chosen:
         return lines
@@ -2216,6 +3091,9 @@ def _inline_gotos(lines):
         _a, _b, x = chosen[name]
         tl = [lines[j] for j in x["tail"]]
         pad = " " * _indent(str(l))
+        rel = _tail_rel_indents([codes[j] for j in x["tail"]],
+                                [_indent(str(lines[j])) - x["i0"]
+                                 for j in x["tail"]])
         if m:
             p = i - 1
             while p >= 0 and not codes[p]:
@@ -2226,39 +3104,53 @@ def _inline_gotos(lines):
             if ctrl and _tail_top_statements(lines, x["tail"]) > 1:
                 hp = " " * _indent(str(lines[p]))
                 new.append(hp + "{")
-                for s in tl:
-                    new.append(pad + " " * max(_indent(str(s)) - x["i0"], 0)
-                               + str(s).strip())
+                for s, r in zip(tl, rel):
+                    new.append(pad + " " * max(r, 0) + str(s).strip())
                 new.append(hp + "}")
             else:
-                for s in tl:
-                    new.append(pad + " " * max(_indent(str(s)) - x["i0"], 0)
-                               + str(s).strip())
+                for s, r in zip(tl, rel):
+                    new.append(pad + " " * max(r, 0) + str(s).strip())
             repl[i] = new
         else:
             cond = m2.group(1).strip()
             new = [pad + "if ( %s )" % cond, pad + "{"]
-            for s in tl:
-                new.append(pad + "  " + " " * max(_indent(str(s)) - x["i0"], 0)
-                           + str(s).strip())
+            for s, r in zip(tl, rel):
+                new.append(pad + "  " + " " * max(r, 0) + str(s).strip())
             new.append(pad + "}")
             repl[i] = new
 
-    drop = {x["li"] for (_a, _b, x) in chosen.values()}
+    drop = {x["li"]: x["name"] for (_a, _b, x) in chosen.values()}
     out = []
     for i, l in enumerate(lines):
         if i in repl:
             for s in repl[i]:
-                out.append(_Line(s, None))
-        elif i in drop:
-            continue
+                out.append((None, _Line(s, None)))
         else:
-            out.append(l)
-    return out
+            out.append((i, l))
+    # A copied tail may itself end in ``goto M;``.  When ``M``'s tail was
+    # inlined in the same pass, ``M``'s label would be dropped while that
+    # fresh copy now names it -- the copy was not in the text when the
+    # references were counted.  So a label is only dropped when nothing
+    # jumps to it any more; one that a copy still names stays, and its own
+    # copies are inlined on the next pass, which is how a jump chain folds.
+    used = set()
+    for (_i, l) in out:
+        for mm in _TAIL_GOTO_REF_RE.finditer(_code(l)):
+            used.add(mm.group(1))
+    res = []
+    for (i, l) in out:
+        if i is not None and i in drop and drop[i] not in used:
+            continue
+        res.append(l)
+    return res
 
 
 INLINE_PASSES = 6
 INLINE_GROWTH = 4
+# A label with more inbound jumps than this is not inlined: the copy is
+# emitted once per jump, so a label reached from every failing arm (the
+# ``done:`` error epilogue) would repeat its tail a hundred times.
+_INLINE_MAX_REFS = 8
 
 
 def _fold_gotos(lines):
@@ -2306,6 +3198,129 @@ def _drop_fallthrough_gotos(lines):
             if j < len(pre) and pre[j] == m.group(1) + ":":
                 continue
         out.append(line)
+    return out
+
+
+# --- status comment refresh ---------------------------------------------------
+
+_STATUS_LINE_RE = re.compile(r"^(\s*//\s*status:\s*)(.*)$")
+_STATUS_GOTO_RE = re.compile(
+    r"^if\s*\(\s*(st_\w+)\s*==\s*(\d+)\s*\)\s*goto\s+([A-Za-z_]\w*)\s*;\s*$")
+_STATUS_BREAK_RE = re.compile(
+    r"^if\s*\(\s*(st_\w+)\s*==\s*(\d+)\s*\)\s*break\s*;\s*$")
+_STATUS_RETURN_RE = re.compile(
+    r"^if\s*\(\s*(st_\w+)\s*==\s*(\d+)\s*\)\s*return(?:\s+(.*?))?;\s*$")
+_STATUS_BLOCK_RE = re.compile(r"^if\s*\(\s*(st_\w+)\s*==\s*(\d+)\s*\)\s*$")
+_STATUS_HELPER_RE = re.compile(r"\b([A-Za-z_]\w*_part\d+)\s*\(")
+
+
+def _status_dispatch(plain):
+    """Collect what the caller's text does for each helper status code.
+
+    ``plain`` is the stripped final text.  A status test appears either as a
+    one-line dispatch (``return``, ``goto``, ``break``) or as an ``if ( s == n )``
+    header whose tail the goto inliner copied into a block beneath it.  The
+    value returned per status is the action text as the caller now spells it.
+    """
+    tests = {}
+    total = len(plain)
+    i = 0
+    while i < total:
+        s = plain[i]
+        m = _STATUS_GOTO_RE.match(s)
+        if m:
+            tests.setdefault(m.group(1), {})[int(m.group(2))] = \
+                "goto " + m.group(3)
+            i += 1
+            continue
+        m = _STATUS_BREAK_RE.match(s)
+        if m:
+            tests.setdefault(m.group(1), {})[int(m.group(2))] = "break"
+            i += 1
+            continue
+        m = _STATUS_RETURN_RE.match(s)
+        if m:
+            what = (m.group(3) or "").strip()
+            tests.setdefault(m.group(1), {})[int(m.group(2))] = \
+                ("return " + what) if what else "return"
+            i += 1
+            continue
+        m = _STATUS_BLOCK_RE.match(s)
+        if m and i + 1 < total and plain[i + 1] == "{":
+            j = i + 2
+            depth = 1
+            body = []
+            while j < total:
+                t = plain[j]
+                d = t.count("{") - t.count("}")
+                if not t and not d:
+                    j += 1
+                    continue
+                depth += d
+                if depth <= 0:
+                    break
+                if t:
+                    body.append(t)
+                j += 1
+            if body:
+                tests.setdefault(m.group(1), {})[int(m.group(2))] = \
+                    "{ " + " ".join(body) + " }"
+            i = j + 1
+            continue
+        i += 1
+    return tests
+
+
+def _refresh_status_comments(lines):
+    """Re-derive each helper's ``status:`` comment from the caller's text.
+
+    The summary is written when the candidate is emitted, before the goto
+    inliner and the fall-through pass run, so a ``goto LABEL_n`` clause can
+    outlive the label whose tail was copied to the call site.  Every clause is
+    therefore rebuilt from the dispatch lines the caller keeps, so it can only
+    name an action the text performs.  A clause whose own test was dropped as
+    a fall-through keeps its wording with a note, because the label it jumps
+    to still follows the call.
+    """
+    plain = [str(x).strip() for x in lines]
+    tests = _status_dispatch(plain)
+    defined = set()
+    for s in plain:
+        if _LABEL_RE.match(s):
+            defined.add(s[:-1].strip())
+    out = list(lines)
+    for i, s in enumerate(plain):
+        m = _STATUS_LINE_RE.match(s)
+        if not m:
+            continue
+        name = None
+        for j in range(i + 1, min(i + 8, len(plain))):
+            hm = _STATUS_HELPER_RE.search(plain[j])
+            if hm:
+                name = hm.group(1)
+                break
+        if name is None:
+            continue
+        actions = tests.get("st_" + name.rsplit("_", 1)[-1], {})
+        clauses = re.split(r",\s*(?=\d+\s*=\s*)", m.group(2))
+        parts = [clauses[0].strip()]
+        for clause in clauses[1:]:
+            cm = re.match(r"(\d+)\s*=\s*(.*)$", clause.strip())
+            if not cm:
+                parts.append(clause.strip())
+                continue
+            code, old = int(cm.group(1)), cm.group(2).strip()
+            if code in actions:
+                parts.append("%d = %s" % (code, actions[code]))
+                continue
+            gm = re.match(r"goto\s+([A-Za-z_]\w*)$", old)
+            if gm and gm.group(1) in defined:
+                parts.append("%d = %s (falls through)" % (code, old))
+        raw = str(lines[i])
+        lead = raw[:len(raw) - len(raw.lstrip(" "))]
+        rebuilt = lead + m.group(1) + ", ".join(parts)
+        if rebuilt != raw:
+            out[i] = _Line(rebuilt, None)
     return out
 
 
@@ -2605,12 +3620,22 @@ def split_large_function(func, sv):
         pre = [x.rstrip() for x in live]
         res = _split_once(func, live, pre)
         if res is None:
-            break
+            # A pass that finds no helper may still have left text the arm
+            # gate cannot see: a ``case`` arm holding a ``goto`` to a label
+            # outside the switch is only extractable once the jump has been
+            # folded away.  Folding and retrying turns the loop into a
+            # split/fold fixed point, so the arms that folding exposes are
+            # extracted too rather than left behind by the one ordering.
+            folded = _fold_gotos(live)
+            if [str(x) for x in folded] == [str(x) for x in live]:
+                break
+            out = folded
+            continue
         out = live
         created += 1
-
     if created:
-        final = _fold_gotos([x for x in out if x is not None])
+        final = _refresh_status_comments(
+            _fold_gotos([x for x in out if x is not None]))
         sv.resize(len(final))
         for i, line in enumerate(final):
             src = getattr(line, "src", None)
